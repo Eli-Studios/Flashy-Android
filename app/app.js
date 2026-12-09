@@ -3378,6 +3378,90 @@ function renderExams(main) {
   $("#btn-new-exam-page", main).onclick = () => examDialog();
 }
 
+function examDialog(exam = null) {
+  openModal(`
+    <div class="modal-inner">
+      <h2>${exam ? "Edit exam" : "New exam"}</h2>
+      <p class="subtitle" style="margin:-0.75rem 0 1rem;">
+        New cards are paced day by day, and reviews are pulled in before the
+        exam so everything is fresh.
+      </p>
+      <div class="field">
+        <label for="f-subject">Subject</label>
+        <input id="f-subject" name="subject" placeholder="e.g. History final" value="${
+          exam ? esc(exam.subject) : ""
+        }" autocomplete="off" />
+        <div class="error">Please enter a subject.</div>
+      </div>
+      <div class="field">
+        <label for="f-exam">Date</label>
+        <input type="date" id="f-exam" name="exam" value="${exam ? exam.date : ""}" />
+        <div class="error">Please pick a date.</div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="btn-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary">${exam ? "Save" : "Create exam"}</button>
+      </div>
+    </div>`);
+  modalForm.dataset.action = "exam";
+  modalForm.dataset.editing = exam ? exam.id : "";
+  $("#btn-cancel", modalForm).onclick = () => modal.close();
+}
+
+function submitExam() {
+  const subject = modalForm.elements.subject.value.trim();
+  const date = modalForm.elements.exam.value;
+  const okSubject = fieldErr("subject", !subject);
+  const okDate = fieldErr("exam", !date);
+  if (!okSubject || !okDate) return;
+
+  if (modalForm.dataset.editing) {
+    const exam = getExam(modalForm.dataset.editing);
+    if (exam) {
+      exam.subject = subject;
+      exam.date = date;
+    }
+    save();
+    modal.close();
+    render();
+    toast("Exam updated");
+  } else {
+    const exam = { id: uid(), subject, date, pageIds: [], cardIds: [] };
+    state.exams.push(exam);
+    save();
+    modal.close();
+    setView({ name: "exam", examId: exam.id });
+    render();
+    toast("Exam created — now assign pages or cards");
+  }
+}
+
+function deleteExamDialog(exam) {
+  openModal(`
+    <div class="modal-inner">
+      <h2>Delete “${esc(exam.subject)}”?</h2>
+      <p class="subtitle">Assigned pages and cards stay untouched. This cannot be undone.</p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="btn-cancel">Cancel</button>
+        <button type="button" class="btn btn-danger" id="btn-confirm">Delete exam</button>
+      </div>
+    </div>`);
+  modalForm.dataset.action = "";
+  $("#btn-cancel", modalForm).onclick = () => modal.close();
+  $("#btn-confirm", modalForm).onclick = () => {
+    state.exams = state.exams.filter((e) => e.id !== exam.id);
+    save();
+    modal.close();
+    setView({ name: "home", examId: null });
+    render();
+    toast("Exam deleted");
+  };
+}
+
+/* ---------- Exam dialogs (restored - they were dropped by the
+   wiki-editor refactor, leaving every New/Edit/Delete exam button
+   pointing at a missing function) ---------- */
+
 function getCardPage(card) {
   return state.nodes.find((n) => n.id === card.nodeId);
 }
@@ -5550,7 +5634,14 @@ function pomoRestoreSession() {
   clearInterval(pomo.timer);
   pomo.timer = null;
   if (s.running) {
-    pomoRun(); /* recomputes endsAt from the stored remainder and resumes */
+    /* recomputes endsAt from the stored remainder and resumes; a reloaded
+       app shows only the running clock - the buttons stay collapsed */
+    pomoRun(false);
+    const pop = $("#pomo-pop");
+    if (pop) {
+      pop.hidden = false;
+      $("#pomo").classList.add("open", "mini");
+    }
   } else {
     if (!pomo.leftMs) pomo.leftMs = dur;
     pomoSync();
@@ -5586,7 +5677,7 @@ function pomoOpenPanel() {
   $("#pomo").classList.remove("mini");
 }
 
-function pomoRun() {
+function pomoRun(expand = true) {
   if (pomo.running) return;
   pomo.running = true;
   /* a fresh phase has leftMs 0 -> use the phase's full duration */
@@ -5595,7 +5686,7 @@ function pomoRun() {
   pomoRequestNotify();
   clearInterval(pomo.timer);
   pomo.timer = setInterval(pomoTick, 500);
-  pomoOpenPanel(); /* a running timer expands its section in the sidebar */
+  if (expand) pomoOpenPanel(); /* a fresh start expands its section in the sidebar */
   pomoTick();
 }
 

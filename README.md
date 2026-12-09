@@ -72,7 +72,8 @@ and configure `signingConfig` in the generated Gradle files under `src-tauri/gen
 ## Project structure
 
 ```
-index.html / app.js / styles.css   ← the Flashy app (copied from the main repo)
+app/
+  index.html / app.js / styles.css ← the Flashy app (copied from the main repo)
 docs/                              ← logo + screenshots
 src-tauri/
   Cargo.toml                       ← Tauri 2 + Rust shell
@@ -86,8 +87,8 @@ src-tauri/
 ## Updating the app
 
 The web app lives in [`Eli-Studios/Flashy`](https://github.com/Eli-Studios/Flashy).
-When it changes, copy `index.html`, `app.js` and `styles.css` from there into this
-repository and push — CI rebuilds the APK automatically.
+When it changes, copy `index.html`, `app.js` and `styles.css` from there into the
+`app/` folder of this repository and push — CI rebuilds the APK automatically.
 
 ## License
 

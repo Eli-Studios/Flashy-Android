@@ -159,6 +159,15 @@ input, textarea, select {
 
 input:focus, textarea:focus { border-color: var(--accent); }
 
+.search-input { margin: 0.35rem 0 1rem; font-size: 0.92rem; padding: 0.55rem 0.85rem; }
+
+.btn-ico {
+  width: 1.05em;
+  height: 1.05em;
+  flex: none;
+  vertical-align: -0.18em;
+}
+
 textarea { resize: vertical; min-height: 5.5rem; }
 
 .app { display: flex; height: 100vh; height: 100dvh; }
@@ -508,6 +517,18 @@ body.resizing { cursor: col-resize; user-select: none; }
   transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
 }
 
+/* off state reads as clearly inactive: grayed out, no color until toggled */
+.study-prefs .global-type:not(.toggled) {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.55;
+}
+
+.study-prefs .global-type:not(.toggled) .pref-dot { border-color: var(--text-muted); }
+
+.study-prefs .global-type:not(.toggled):hover { opacity: 0.85; }
+
 .pref-dot {
   width: 7px;
   height: 7px;
@@ -816,7 +837,7 @@ button.crumb:hover { background: var(--surface-hover); color: var(--text); }
   border-left: 4px solid var(--good);
   border-radius: var(--radius);
   padding: 0.9rem 1.1rem;
-  margin-bottom: 0;
+  margin: 1.15rem 0 0.9rem;
 }
 
 .exam-banner-info strong { font-size: 1rem; }

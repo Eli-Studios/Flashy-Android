@@ -704,6 +704,25 @@ function pageIconHtml() {
   </svg>`;
 }
 
+/* Stroke-style action icons. They share the 24-viewBox line style of the
+   backup rail so the whole app reads as one family; Import mirrors the
+   backup/export icon's arrow direction (restore points down, import up). */
+function strokeIcon(paths) {
+  return `<svg class="btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+}
+const icoImport = () =>
+  strokeIcon(`<path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />
+    <path d="M12 15V4" />
+    <path d="m8 8 4-4 4 4" />`);
+const icoCalendar = () =>
+  strokeIcon(`<rect x="3.5" y="5" width="17" height="15.5" rx="2.2" />
+    <path d="M8 3.2v3.6M16 3.2v3.6M3.5 10h17" />`);
+const icoPlay = () =>
+  strokeIcon(`<path d="M8.2 5.9v12.2c0 .8.9 1.3 1.6.9l9.6-6.1a1.05 1.05 0 0 0 0-1.8L9.8 5a1.05 1.05 0 0 0-1.6.9Z" />`);
+const icoRedo = () =>
+  strokeIcon(`<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" />`);
+
 function setAllFolders(collapsed) {
   for (const n of state.nodes) if (n.type === "folder") n.collapsed = collapsed;
   save();
@@ -716,6 +735,7 @@ function buildTree(container, opts = {}) {
   const addRows = (parentId, depth) => {
     for (const node of childNodes(parentId)) {
       const isFolder = node.type === "folder";
+      if (opts.filter && !opts.filter.has(node.id)) continue;
       const n = subtreeDue(node.id);
       const row = document.createElement("button");
       row.className =
@@ -739,7 +759,7 @@ function buildTree(container, opts = {}) {
         <span class="name">${
           isFolder ? folderIconHtml(node) : pageIconHtml()
         } ${esc(node.name)}${
-        nodeHasExam(node.id) ? " 📅" : ""
+        nodeHasExam(node.id) ? ` ${icoCalendar()}` : ""
       }</span>
         <span class="badge ${n ? "" : "zero"}">${n}</span>`;
       row.onclick = (e) => {
@@ -890,11 +910,43 @@ function buildTree(container, opts = {}) {
         });
       }
       container.appendChild(row);
-      if (isFolder && !node.collapsed) addRows(node.id, depth + 1);
+      if (isFolder && (!node.collapsed || opts.filter)) addRows(node.id, depth + 1);
     }
   };
   addRows(opts.rootId ?? null, 0);
 }
+
+/* Search helper shared by Home and Library: returns the set of node ids whose
+   name matches the query plus all their ancestors (so matches stay visible in
+   the tree), or null when the query is empty. */
+function filterMatchSet(q) {
+  const t = String(q || "").trim().toLowerCase();
+  if (!t) return null;
+  const byParent = new Map();
+  for (const n of state.nodes) {
+    const k = n.parentId ?? "";
+    if (!byParent.has(k)) byParent.set(k, []);
+    byParent.get(k).push(n);
+  }
+  const keep = new Set();
+  const walk = (id) => {
+    let hit = false;
+    for (const n of byParent.get(id ?? "") || []) {
+      if (walk(n.id) || n.name.toLowerCase().includes(t)) {
+        keep.add(n.id);
+        hit = true;
+      }
+    }
+    return hit;
+  };
+  walk(null);
+  return keep;
+}
+
+/* search boxes remember what you typed across re-renders */
+let libQuery = "";
+let homeQuery = "";
+let examPickQuery = "";
 
 function renderSidebar() {
   buildTree($("#node-list"), { dnd: true });
@@ -931,12 +983,12 @@ function renderHome(main) {
           <p class="subtitle">${subtitle}</p>
         </div>
         <div class="actions">
-          <button class="btn btn-ghost" id="btn-import">\u2b06\ufe0f Import</button>
-          <button class="btn btn-ghost" id="btn-new-exam">\ud83d\udcc5 New exam</button>
+          <button class="btn btn-ghost" id="btn-import">${icoImport()} Import</button>
+          <button class="btn btn-ghost" id="btn-new-exam">${icoCalendar()} New exam</button>
           <button class="btn btn-primary" id="btn-study-all" ${
             allStudied || due + fresh ? "" : "disabled"
           }>
-            ${allStudied ? `\ud83d\udd01 Study again (${total})` : `\u25b6 Study all (${due + fresh})`}
+            ${allStudied ? `${icoRedo()} Study again (${total})` : `${icoPlay()} Study all (${due + fresh})`}
           </button>
         </div>
       </div>
@@ -948,12 +1000,12 @@ function renderHome(main) {
       </div>
 
       <div class="study-prefs">
-        <button class="global-type pref-type" id="btn-global-type"
+        <button class="global-type pref-type ${state.typeAnswer ? "toggled" : ""}" id="btn-global-type"
                 title="Global default for typing answers \u2014 decks and single cards can override it">
           <span class="pref-dot" aria-hidden="true"></span>
           \u2328 Type answers: ${state.typeAnswer ? "On" : "Off"}
         </button>
-        <button class="global-type pref-smart" id="btn-global-smart"
+        <button class="global-type pref-smart ${smartCheckOn() ? "toggled" : ""}" id="btn-global-smart"
                 title="Intelligent check for typed answers: forgives typos, word order and filler words. Runs 100% offline \u2014 no cloud, no AI model.">
           <span class="pref-dot" aria-hidden="true"></span>
           \u2713 Smart check: ${smartCheckOn() ? "On" : "Off"}
@@ -987,7 +1039,7 @@ function renderHome(main) {
               : 0;
             return `
           <button class="exam-chip" data-exam="${exam.id}">
-            <span class="name">\ud83d\udcc5 ${esc(exam.subject)} \u2014 ${fmtDate(exam.date)} \u00b7 in ${
+            <span class="name">${icoCalendar()} ${esc(exam.subject)} \u2014 ${fmtDate(exam.date)} \u00b7 in ${
               info.daysLeft
             } day${info.daysLeft === 1 ? "" : "s"}</span>
             <span class="meta">${info.learned}/${info.total} learned${
@@ -1002,6 +1054,7 @@ function renderHome(main) {
       }
 
       <div class="row-header"><h2>Library</h2></div>
+      <input class="search-input" id="home-search" type="search" placeholder="Search your library\u2026" autocomplete="off" value="${esc(homeQuery)}" />
       <div class="deck-grid" id="node-grid"></div>
     </div>`;
 
@@ -1037,34 +1090,48 @@ function renderHome(main) {
   };
 
   const grid = $("#node-grid", main);
-  const roots = childNodes(null);
-  if (!roots.length) {
-    grid.innerHTML = `<div class="empty">Your library is empty.<br>Create a page to start adding cards.</div>`;
-  }
-  for (const node of roots) {
-    const isFolder = node.type === "folder";
-    const n = subtreeDue(node.id);
-    const count = isFolder
-      ? subtreeCards(node.id).length
-      : nodeCards(node.id).length;
-    const pct = count ? Math.round(((count - n) / count) * 100) : 0;
-    const action = n ? "Study" : "Study again";
-    const el = document.createElement("button");
-    el.className = "deck-card";
-    el.innerHTML = `
+  const fillGrid = (q) => {
+    const t = String(q || "").trim().toLowerCase();
+    const matches = t
+      ? state.nodes.filter((n) => n.name.toLowerCase().includes(t))
+      : childNodes(null);
+    grid.innerHTML = "";
+    if (!matches.length) {
+      grid.innerHTML = t
+        ? `<div class="empty">Nothing matches \u201c${esc(q.trim())}\u201d.</div>`
+        : `<div class="empty">Your library is empty.<br>Create a page to start adding cards.</div>`;
+    }
+    for (const node of matches) {
+      const isFolder = node.type === "folder";
+      const n = subtreeDue(node.id);
+      const count = isFolder
+        ? subtreeCards(node.id).length
+        : nodeCards(node.id).length;
+      const pct = count ? Math.round(((count - n) / count) * 100) : 0;
+      const action = n ? "Study" : "Study again";
+      const where = t && node.parentId ? `${esc(pathLabel(node.parentId))} \u00b7 ` : "";
+      const el = document.createElement("button");
+      el.className = "deck-card";
+      el.innerHTML = `
       <span class="name">${isFolder ? folderIconHtml(node) : pageIconHtml()} ${esc(node.name)}</span>
-      <span class="meta">${isFolder
+      <span class="meta">${where}${isFolder
         ? `${descendantPages(node.id).length} page${descendantPages(node.id).length === 1 ? "" : "s"} \u00b7 `
         : ""}${count} card${count === 1 ? "" : "s"} \u00b7
         ${n ? `<strong>${n} to study</strong>` : "all caught up \ud83c\udf89"}</span>
       <div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div>
       <span class="study-action">${action}</span>`;
-    el.onclick = () => {
-      setView({ name: "node", nodeId: node.id });
-      render();
-    };
-    grid.appendChild(el);
-  }
+      el.onclick = () => {
+        setView({ name: "node", nodeId: node.id });
+        render();
+      };
+      grid.appendChild(el);
+    }
+  };
+  fillGrid(homeQuery);
+  $("#home-search", main).oninput = (e) => {
+    homeQuery = e.target.value;
+    fillGrid(homeQuery);
+  };
 
   $("#btn-study-all", main).onclick = () => startSession(null, allStudied);
 }
@@ -1094,7 +1161,7 @@ function renderLibrary(main) {
         <div class="actions">
           <button class="btn btn-ghost" id="btn-lib-expand" title="Expand all folders">Expand all</button>
           <button class="btn btn-ghost" id="btn-lib-collapse" title="Collapse all folders">Collapse all</button>
-          <button class="btn btn-ghost" id="btn-import">⬆️ Import</button>
+          <button class="btn btn-ghost" id="btn-import">${icoImport()} Import</button>
           <button class="btn btn-ghost" id="btn-add-folder">${folderGlyphHtml()} Folder</button>
           <button class="btn btn-ghost" id="btn-add-page">${pageIconHtml()} Page</button>
         </div>
@@ -1104,18 +1171,30 @@ function renderLibrary(main) {
         edge (or another page) to reorder, or onto the empty space below to move
         back to the top level.
       </p>
+      <input class="search-input" id="lib-search" type="search" placeholder="Search folders and pages\u2026" autocomplete="off" value="${esc(libQuery)}" />
       <div class="lib-tree" id="lib-tree"></div>
     </div>`;
 
   bindBack(main);
+  const search = $("#lib-search", main);
   const tree = $("#lib-tree", main);
-  buildTree(tree, { dnd: true });
-  attachRootDrop(tree);
-  if (!tree.querySelector(".tree-row")) {
-    tree.innerHTML = `
+  const redrawTree = () => {
+    buildTree(tree, { dnd: true, filter: filterMatchSet(libQuery) });
+    attachRootDrop(tree);
+    if (!tree.querySelector(".tree-row")) {
+      const t = libQuery.trim();
+      tree.innerHTML = t
+        ? `<div class="empty">Nothing matches \u201c${esc(t)}\u201d.</div>`
+        : `
       <div class="empty">Nothing here yet.<br>
         Create a folder or a page, or import your RemNote export.</div>`;
-  }
+    }
+  };
+  redrawTree();
+  search.oninput = () => {
+    libQuery = search.value;
+    redrawTree();
+  };
   $("#btn-lib-expand", main).onclick = () => setAllFolders(false);
   $("#btn-lib-collapse", main).onclick = () => setAllFolders(true);
   $("#btn-add-folder", main).onclick = () => newNodeDialog("folder");
@@ -1205,7 +1284,7 @@ function renderFolder(main, folder) {
         <div class="actions">
           <button class="btn btn-primary" id="btn-study" ${
             cards.length ? "" : "disabled"
-          }>${allStudied ? "🔁 Study again" : "\u25b6 Study"}</button>
+          }>${allStudied ? `${icoRedo()} Study again` : `${icoPlay()} Study`}</button>
           <button class="btn btn-ghost" id="btn-folder-expand" title="Expand all folders">Expand all</button>
           <button class="btn btn-ghost" id="btn-folder-collapse" title="Collapse all folders">Collapse all</button>
           <button class="btn btn-ghost" id="btn-add-page">${pageIconHtml()} Page</button>
@@ -1666,9 +1745,7 @@ function renderPage(main, page) {
   }</p>
         </div>
         <div class="actions">
-          <button class="btn btn-primary" id="btn-study" ${cards.length ? "" : "disabled"}>${
-    allStudied ? "\ud83d\udd01 Study again" : "\u25b6 Study"
-  }</button>
+          <button class="btn btn-primary" id="btn-study" ${cards.length ? "" : "disabled"}>${allStudied ? `${icoRedo()} Study again` : `${icoPlay()} Study`}</button>
           <button class="btn btn-ghost ${page.typeAnswer ? "toggled" : ""}" id="btn-type"
                   title="Type-answer mode for this page: Default (follow global) \u2192 On \u2192 Off">
             \u2328 Type answers: ${
@@ -2711,7 +2788,7 @@ function renderPage(main, page) {
     }
     const bs = $("#btn-study", main);
     bs.disabled = !cs.length;
-    bs.textContent = as ? "\ud83d\udd01 Study again" : "\u25b6 Study";
+    bs.innerHTML = as ? `${icoRedo()} Study again` : `${icoPlay()} Study`;
     refreshCardsView();
   };
   refreshCards();
@@ -3224,7 +3301,7 @@ function renderExam(main, examId) {
     <div class="view">
       <div class="view-header">
         <div>
-          <h1>📅 ${esc(exam.subject)}</h1>
+          <h1>${icoCalendar()} ${esc(exam.subject)}</h1>
           <p class="subtitle">${
             info.passed
               ? `${fmtDate(exam.date)} — date passed`
@@ -3245,6 +3322,7 @@ function renderExam(main, examId) {
         <div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div>
       </div>
 
+      <input class="search-input" id="exam-pick-search" type="search" placeholder="Search pages and cards\u2026" autocomplete="off" value="${esc(examPickQuery)}" />
       <div class="row-header"><h2>Pages</h2></div>
       <div class="assign-list" id="page-assign">
         ${
@@ -3291,6 +3369,17 @@ function renderExam(main, examId) {
     </div>`;
 
   bindBack(main);
+  const applyPickFilter = () => {
+    const t = examPickQuery.trim().toLowerCase();
+    $$("#page-assign .assign-row, #card-assign .assign-row", main).forEach((row) => {
+      row.style.display = !t || row.textContent.toLowerCase().includes(t) ? "" : "none";
+    });
+  };
+  applyPickFilter();
+  $("#exam-pick-search", main).oninput = (e) => {
+    examPickQuery = e.target.value;
+    applyPickFilter();
+  };
   $("#btn-study-exam", main).onclick = () => startExamSession(examId);
   $("#btn-edit-exam", main).onclick = () => examDialog(exam);
   $("#btn-delete-exam", main).onclick = () => deleteExamDialog(exam);
@@ -3331,7 +3420,7 @@ function renderExams(main) {
           }</p>
         </div>
         <div class="actions">
-          <button class="btn btn-primary" id="btn-new-exam-page">📅 New exam</button>
+          <button class="btn btn-primary" id="btn-new-exam-page">${icoCalendar()} New exam</button>
         </div>
       </div>
 

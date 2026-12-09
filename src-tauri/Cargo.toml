@@ -1,0 +1,25 @@
+[package]
+name = "flashy-android"
+version = "1.0.0"
+description = "Flashy - flashcards for phones, tablets and e-readers"
+authors = ["Eli-Studios"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "flashy_android_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

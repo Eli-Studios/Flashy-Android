@@ -1,0 +1,6 @@
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/
+
+# Generated Android project (recreate with: cargo tauri android init)
+# Commit it instead if you customize gradle files or native resources.

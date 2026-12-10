@@ -1665,6 +1665,29 @@ function syncPageCards(page, text) {
   return { total: parsed.length, added: fresh.length };
 }
 
+/* ---------- cards -> page text ----------
+   The editor and syncPageCards treat `page.content` as the source of truth,
+   so every card that lives on a page must also exist as a line in its text.
+   Imports use these helpers to write the card lines; without them an import
+   left the editor blank (the cards only lived in state) and the next save
+   "synced" the empty text - wiping every imported card on the page. */
+function cardToLines(c) {
+  if (c.type === "cloze") return [c.front];
+  const front = String(c.front ?? "").trim();
+  const back = String(c.back ?? "");
+  const bl = back.split("\n");
+  /* pick a separator the front itself does not use, so re-parsing yields
+     the same front/back split */
+  const sep = !front.includes(">>") ? ">>" : !front.includes("==") ? "==" : "::";
+  if (bl.length <= 1) return [`${front} ${sep} ${bl[0] ?? ""}`.trimEnd()];
+  /* multiline: first line after the separator, the rest as indented items -
+     the extractor joins them back into the same multiline answer */
+  return [`${front} ${sep} ${bl[0]}`, ...bl.slice(1).map((s) => `  - ${s}`)];
+}
+function cardsToText(cards) {
+  return (cards || []).flatMap(cardToLines).join("\n");
+}
+
 /* =====================================================================
    Block editor — Anytype/RemNote-style editing over the line-based
    document model. `page.content` stays a plain markdown-ish string, so
@@ -1792,6 +1815,13 @@ const DOC_SLASH_ITEMS = [
 function renderPage(main, page) {
   if (typeof page.content !== "string") page.content = "";
   const cards = nodeCards(page.id);
+  /* heal pages created by older imports: cards existed in state but their
+     lines were never written into the page text (blank editor, and the next
+     save wiped the cards). Regenerate the text from the cards. */
+  if (!page.content.trim() && cards.length) {
+    page.content = cardsToText(cards);
+    save();
+  }
   const n = cards.filter((c) => isDue(c) || isNew(c)).length;
   const allStudied = cards.length > 0 && n === 0;
 
@@ -2898,7 +2928,7 @@ function renderPage(main, page) {
   };
 }
 
-window.__doc = { docExtractCards, syncPageCards, renderDoc, docIsCardLine, backItems, stripItemPrefix, save };
+window.__doc = { docExtractCards, syncPageCards, renderDoc, docIsCardLine, backItems, stripItemPrefix, save, cardsToText, cardToLines };
 
 /* ---------- Review ---------- */
 
@@ -4388,7 +4418,8 @@ function pushImportClozes(T, out) {
 }
 
 function emitRemNoteNode(node, out) {
-  const T = stripInlineMd(stripImportHints(node.text));
+  const rawT = stripImportHints(node.text);
+  const T = stripInlineMd(rawT);
   const kids = node.children;
 
   if (!T) {
@@ -4396,8 +4427,10 @@ function emitRemNoteNode(node, out) {
     return;
   }
 
-  if (clozeParts(T).length) {
-    pushImportClozes(T, out);
+  /* cloze must be detected on the RAW line: stripInlineMd would eat the
+     backticks and silently drop standalone cloze lines on import */
+  if (clozeParts(rawT).length) {
+    pushImportClozes(rawT.trim(), out);
     return;
   }
 
@@ -5614,6 +5647,7 @@ function submitImport() {
   );
   let added = 0;
   let dups = 0;
+  const addedCards = [];
   for (const c of cards) {
     const base = {
       id: uid(),
@@ -5637,7 +5671,17 @@ function submitImport() {
     seen.add(k);
     restoreCardLearning(card); /* re-imported cards keep their old schedule */
     state.cards.push(card);
+    addedCards.push(card);
     added++;
+  }
+  /* write the card lines into the page text so the editor shows them and
+     the next save cannot wipe them */
+  const targetPage = getNode(pageId);
+  if (targetPage && addedCards.length) {
+    const txt = cardsToText(addedCards);
+    targetPage.content = targetPage.content
+      ? `${targetPage.content.replace(/\s+$/, "")}\n\n${txt}`
+      : txt;
   }
   save();
   modal.close();
@@ -5661,6 +5705,7 @@ function submitRemStructureImport() {
   let rootId = null;
 
   const addCards = (pageId, cards) => {
+    const addedCards = [];
     const seen = new Set(
       state.cards
         .filter((c) => c.nodeId === pageId)
@@ -5691,8 +5736,10 @@ function submitRemStructureImport() {
       seen.add(k);
       restoreCardLearning(card); /* re-imported cards keep their old schedule */
       state.cards.push(card);
+      addedCards.push(card);
       added++;
     }
+    return addedCards;
   };
 
   const walk = (t, parentId) => {
@@ -5707,7 +5754,12 @@ function submitRemStructureImport() {
     state.nodes.push(node);
     pages++;
     if (!rootId) rootId = node.id;
-    if (t.kind === "page") addCards(node.id, t.cards);
+    if (t.kind === "page") {
+      const got = addCards(node.id, t.cards);
+      /* the editor renders page.content - write the card lines so imported
+         pages are never blank and a later save cannot wipe the cards */
+      if (got.length) node.content = cardsToText(got);
+    }
     for (const ch of t.children) walk(ch, node.id);
   };
   for (const r of st.roots) walk(r, null);

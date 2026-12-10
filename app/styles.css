@@ -2512,16 +2512,31 @@ details#sync-advanced[open] summary {
   z-index: 5;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
+/* iframe embeds swallow every click, so their handle ships with the element
+   and only appears on hover or once selected (pressing it selects too) */
+.doc-embed > .media-resize-handle,
+.card-embed > .media-resize-handle {
+  display: none;
+}
+.doc-embed:hover > .media-resize-handle,
+.doc-embed.media-selected > .media-resize-handle,
+.card-embed:hover > .media-resize-handle,
+.card-embed.media-selected > .media-resize-handle {
+  display: block;
+}
 .doc-ctx-menu {
   position: fixed;
   z-index: 2000;
-  display: grid;
+  display: none;
   min-width: 150px;
   padding: 0.3rem;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
   box-shadow: var(--shadow, 0 8px 24px rgba(0, 0, 0, 0.25));
+}
+.doc-ctx-menu.open {
+  display: grid;
 }
 .doc-ctx-menu button {
   text-align: left;

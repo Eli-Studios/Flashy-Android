@@ -3057,6 +3057,7 @@ function renderPage(main, page) {
     const h = e.target.closest?.(".media-resize-handle");
     if (!h) return;
     const el = h.closest(".doc-media, .doc-embed, .card-media, .card-embed") || h.parentElement;
+    selectMediaEl(el); /* outline + Delete-key support, even for iframe embeds */
     const pw = el.parentElement ? el.parentElement.getBoundingClientRect().width : 0;
     if (!pw) return;
     e.preventDefault();
@@ -6830,7 +6831,13 @@ function mediaSaveW(el) {
   try { store.setItem("remflash.mediaW", JSON.stringify(MEDIA_W)); } catch {}
 }
 
-/* right-click menu inside the page editor (Delete media / Delete block) */
+/* right-click menu inside the page editor (Delete media / Delete block).
+   Visibility is class-based: an explicit CSS display rule would beat the
+   hidden attribute and leave the menu stuck on screen forever. */
+function docCtxHide() {
+  const m = document.getElementById("doc-ctx");
+  if (m) m.classList.remove("open");
+}
 function docCtxShow(x, y, items) {
   let m = document.getElementById("doc-ctx");
   if (!m) {
@@ -6838,27 +6845,29 @@ function docCtxShow(x, y, items) {
     m.id = "doc-ctx";
     m.className = "doc-ctx-menu";
     document.body.appendChild(m);
-    document.addEventListener(
-      "click",
-      (ev) => {
-        if (!m.contains(ev.target)) m.hidden = true;
-      },
-      true
-    );
+    /* any press, right-click or scroll outside the menu closes it */
+    const close = (ev) => {
+      if (ev && ev.target && m.contains(ev.target)) return;
+      m.classList.remove("open");
+    };
+    document.addEventListener("pointerdown", close, true);
+    document.addEventListener("click", close, true);
+    document.addEventListener("contextmenu", close, true);
+    document.addEventListener("scroll", close, true);
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape") m.hidden = true;
+      if (ev.key === "Escape") m.classList.remove("open");
     });
   }
   m.innerHTML = items
     .map((it, i) => `<button type="button" data-i="${i}">${esc(it.label)}</button>`)
     .join("");
-  m.hidden = false;
+  m.classList.add("open");
   m.style.left = `${Math.max(4, Math.min(x, window.innerWidth - 170))}px`;
   m.style.top = `${Math.max(4, Math.min(y, window.innerHeight - 44 * items.length - 8))}px`;
   m.querySelectorAll("button").forEach((b) => {
     b.onclick = (ev) => {
       ev.stopPropagation();
-      m.hidden = true;
+      m.classList.remove("open");
       items[+b.dataset.i].run();
     };
   });
@@ -6932,6 +6941,15 @@ async function hydrateMedia(root) {
     else if (el.dataset.kind === "video") el.innerHTML = `<video class="media-video" controls src="${escAttr(src2)}"></video>`;
     else
       el.innerHTML = `<iframe class="media-embed" src="${escAttr(src2)}" allowfullscreen loading="lazy" referrerpolicy="no-referrer" title="Embedded content"></iframe>`;
+    /* iframes swallow every click and right-click, so an embed could never
+       be selected to get its resize handle - give it one right away; CSS
+       only reveals it on hover or once selected */
+    if (!el.querySelector(".media-resize-handle")) {
+      const h = document.createElement("span");
+      h.className = "media-resize-handle";
+      h.title = "Drag to resize";
+      el.appendChild(h);
+    }
     mediaApplyW(el);
   }
   /* bare-link images resized by the user carry their width too */

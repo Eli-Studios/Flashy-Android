@@ -6374,7 +6374,8 @@ async function mediaPut(file) {
   }
   const rec = {
     id: "m" + uid(),
-    name: String(file.name || "file"),
+    /* brackets/newlines would break the ![name](media:ID) reference syntax */
+    name: String(file.name || "file").replace(/[\[\]\r\n]/g, "_"),
     mime: String(file.type || "application/octet-stream"),
     size: file.size,
     createdAt: Date.now(),

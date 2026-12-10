@@ -2298,6 +2298,60 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
   letter-spacing: 0.12em;
 }
 
+/* one-code sync wizard */
+.sync-code-big {
+  min-height: 0;
+  height: 3.4rem;
+  resize: none;
+  text-align: center;
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  line-height: 3.2rem;
+  word-break: keep-all;
+  color: var(--accent, #0091ff);
+  cursor: pointer;
+}
+.sync-code-in {
+  width: 100%;
+  height: 3.2rem;
+  text-align: center;
+  text-transform: uppercase;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  color: var(--accent, #0091ff);
+}
+.sync-steps {
+  margin: 0.75rem 0 0.25rem;
+  padding-left: 1.4rem;
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.92rem;
+  color: var(--text-muted);
+}
+.sync-steps li::marker {
+  color: var(--accent, #0091ff);
+  font-weight: 700;
+}
+details#sync-advanced {
+  margin: 0.5rem 0;
+}
+details#sync-advanced summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  user-select: none;
+  padding: 0.25rem 0;
+}
+details#sync-advanced summary:hover {
+  color: var(--text);
+}
+details#sync-advanced[open] summary {
+  margin-bottom: 0.35rem;
+}
+
 /* ---------- media in the editor and on flashcards ---------- */
 .doc-tools {
   opacity: 0;

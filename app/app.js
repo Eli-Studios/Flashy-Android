@@ -7088,6 +7088,232 @@ async function syncSafetyCode(key) {
   return `${out.slice(0, 3)}-${out.slice(3)}`;
 }
 
+/* ---------- one-code sync ----------
+   The devices find each other through a tiny public WebRTC-signaling
+   relay. The relay never sees your data: the library travels directly
+   between the two devices, and it is end-to-end encrypted with a key
+   derived from the sync code - which the relay never learns. */
+
+const SYNC_RELAY_WS = "wss://0.peerjs.com/peerjs?key=peerjs&version=1.5.5";
+const SYNC_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; /* no I L O 0 1 */
+
+function syncMakeCode() {
+  const g = () => {
+    const b = crypto.getRandomValues(new Uint8Array(4));
+    let s = "";
+    for (const x of b) s += SYNC_CODE_ALPHABET[x % SYNC_CODE_ALPHABET.length];
+    return s;
+  };
+  return `${g()}-${g()}-${g()}`;
+}
+
+/* users type the code in any shape - tolerate spaces, dashes, lowercase;
+   reject characters that are not part of the unambiguous alphabet */
+function syncNormCode(raw) {
+  const c = String(raw || "").toUpperCase().replace(/[^A-Z2-9]/g, "");
+  if (!c) return null;
+  for (const ch of c) if (!SYNC_CODE_ALPHABET.includes(ch)) return null;
+  return c;
+}
+
+/* the "room" both devices meet in is derived from the first 8 characters;
+   the relay therefore never learns enough to decrypt anything.
+   The code is canonicalised first (dashes removed) so the showing device
+   and the typing device always derive the SAME room. */
+function syncCanonCode(code) {
+  return String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+async function syncRoomIds(code) {
+  const canon = syncCanonCode(code);
+  const h = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode("flashy-room:" + canon.slice(0, 8))
+    )
+  );
+  const hex = [...h.slice(0, 5)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return { host: `flashy-${hex}-h`, guest: `flashy-${hex}-g` };
+}
+
+/* the encryption key comes from the FULL code (canonicalised the same way) */
+async function syncKeyFromCode(code) {
+  const canon = syncCanonCode(code);
+  const digest = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode("flashy-key:" + canon)
+    )
+  );
+  return syncDeriveKey(canon, digest.slice(0, 16));
+}
+
+/* connect to the signaling relay; resolves once the relay confirms our
+   address (OPEN). Rejects with a short machine-readable reason. */
+function syncRelayOpen(peerId, hooks = {}) {
+  return new Promise((resolve, reject) => {
+    let token = "";
+    crypto
+      .getRandomValues(new Uint8Array(8))
+      .forEach((b) => (token += b.toString(16).padStart(2, "0")));
+    let ws;
+    try {
+      ws = new WebSocket(
+        `${SYNC_RELAY_WS}&id=${encodeURIComponent(peerId)}&token=${token}`
+      );
+    } catch {
+      return reject(new Error("relay-unreachable"));
+    }
+    let opened = false;
+    let relayObj = null; /* callers attach onMessage/onClose to this */
+    const hb = setInterval(() => {
+      try {
+        if (ws.readyState === 1) ws.send(JSON.stringify({ type: "HEARTBEAT" }));
+      } catch {}
+    }, 4500);
+    const to = setTimeout(() => {
+      if (!opened) {
+        clearInterval(hb);
+        try { ws.close(); } catch {}
+        reject(new Error("relay-unreachable"));
+      }
+    }, 12000);
+    ws.onmessage = (e) => {
+      let m;
+      try { m = JSON.parse(String(e.data)); } catch { return; }
+      if (m.type === "OPEN" && !opened) {
+        opened = true;
+        clearTimeout(to);
+        relayObj = {
+          ws,
+          send: (msg) => {
+            try { if (ws.readyState === 1) ws.send(JSON.stringify(msg)); } catch {}
+          },
+          close: () => {
+            clearInterval(hb);
+            try { ws.close(); } catch {}
+          },
+        };
+        return resolve(relayObj);
+      }
+      if (m.type === "ID-TAKEN") {
+        clearInterval(hb);
+        clearTimeout(to);
+        try { ws.close(); } catch {}
+        return reject(new Error("id-taken"));
+      }
+      if (m.type === "ERROR" && !opened) {
+        clearInterval(hb);
+        clearTimeout(to);
+        try { ws.close(); } catch {}
+        return reject(new Error("relay-error"));
+      }
+      if (opened && relayObj && typeof relayObj.onMessage === "function")
+        relayObj.onMessage(m);
+    };
+    ws.onerror = () => {
+      if (!opened) {
+        clearInterval(hb);
+        clearTimeout(to);
+        reject(new Error("relay-unreachable"));
+      }
+    };
+    ws.onclose = () => {
+      clearInterval(hb);
+      if (!opened) {
+        clearTimeout(to);
+        reject(new Error("relay-unreachable"));
+      } else if (relayObj && typeof relayObj.onClose === "function")
+        relayObj.onClose();
+    };
+  });
+}
+
+/* the device that SHOWS the code: waits in the room and answers whoever
+   shows up with the right code */
+async function syncHostCode(code, hooks = {}) {
+  const key = await syncKeyFromCode(code);
+  const ids = await syncRoomIds(code);
+  const relay = await syncRelayOpen(ids.host);
+  const pc = new RTCPeerConnection({ iceServers: SYNC_ICE });
+  const conn = {
+    pc, ch: null, key, peer: null, buf: {}, cid: 0,
+    role: "host", auto: true, relay,
+  };
+  pc.ondatachannel = (e) => syncWireChannel(conn, e.channel);
+  syncWatch(conn);
+  let answered = false;
+  relay.onMessage = (m) => {
+    if (m.type === "OFFER" && !answered) {
+      answered = true;
+      (async () => {
+        await conn.pc.setRemoteDescription({
+          type: "offer",
+          sdp: (m.payload && m.payload.sdp && m.payload.sdp.sdp) || m.payload.sdp,
+        });
+        await conn.pc.setLocalDescription(await conn.pc.createAnswer());
+        await syncIceDone(conn.pc);
+        relay.send({
+          type: "ANSWER",
+          dst: m.src,
+          payload: { sdp: conn.pc.localDescription },
+        });
+        if (hooks.status) hooks.status("The other device is connecting\u2026");
+      })().catch((e) =>
+        syncErr("Could not link the devices: " + (e && e.message ? e.message : e))
+      );
+    }
+  };
+  relay.onClose = () => {
+    if (!conn.ch || conn.ch.readyState !== "open")
+      syncErr(
+        "The connection dropped before the other device joined. Check your internet and press \u201cShow my code\u201d again."
+      );
+  };
+  if (hooks.status) hooks.status("Waiting for the other device\u2026");
+  return conn;
+}
+
+/* the device that TYPES the code: connects automatically, no reply codes */
+async function syncGuestCode(code, hooks = {}) {
+  const key = await syncKeyFromCode(code);
+  const ids = await syncRoomIds(code);
+  const relay = await syncRelayOpen(ids.guest);
+  const pc = new RTCPeerConnection({ iceServers: SYNC_ICE });
+  const conn = {
+    pc, ch: null, key, peer: null, buf: {}, cid: 0,
+    role: "guest", auto: true, relay,
+  };
+  syncWireChannel(conn, pc.createDataChannel("flashy", { ordered: true }));
+  syncWatch(conn);
+  await pc.setLocalDescription(await pc.createOffer());
+  await syncIceDone(pc);
+  relay.send({ type: "OFFER", dst: ids.host, payload: { sdp: pc.localDescription } });
+  if (hooks.status) hooks.status("Connecting\u2026");
+  const ansMsg = await new Promise((resolve, reject) => {
+    const to = setTimeout(() => reject(new Error("no-answer")), 25000);
+    relay.onMessage = (m) => {
+      if (m.type === "ANSWER") {
+        clearTimeout(to);
+        resolve(m);
+      } else if (m.type === "LEAVE") {
+        clearTimeout(to);
+        reject(new Error("no-answer"));
+      }
+    };
+    relay.onClose = () => {
+      clearTimeout(to);
+      reject(new Error("relay-unreachable"));
+    };
+  });
+  await pc.setRemoteDescription({
+    type: "answer",
+    sdp: (ansMsg.payload && ansMsg.payload.sdp && ansMsg.payload.sdp.sdp) || ansMsg.payload.sdp,
+  });
+  return conn;
+}
+
 async function syncEncrypt(key, obj) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const pt = new TextEncoder().encode(JSON.stringify(obj));
@@ -7263,6 +7489,7 @@ function syncClose(conn) {
   if (!conn) return;
   try { if (conn.ch) conn.ch.close(); } catch {}
   try { if (conn.pc) conn.pc.close(); } catch {}
+  try { if (conn.relay) conn.relay.close(); } catch {}
   if (syncConn === conn) syncConn = null;
   syncStatus("Disconnected.");
   const acts = modalForm.querySelector("#sync-actions");
@@ -7291,7 +7518,12 @@ async function syncSend(conn, obj) {
     conn.ch.send(
       JSON.stringify({ t: "chunk", id, i, n: split.n, d: split.parts[i] })
     );
-    if (i % 8 === 7) await new Promise((r) => setTimeout(r, 0)); /* let the channel drain */
+    conn.sent = (conn.sent || 0) + split.parts[i].length;
+    if (i % 8 === 7) {
+      /* let the channel drain and show that something is happening */
+      syncStatus(`Syncing\u2026 ${Math.round(conn.sent / 1024)} KB sent`);
+      await new Promise((r) => setTimeout(r, 0));
+    }
   }
 }
 
@@ -7305,6 +7537,9 @@ function syncFeed(conn, raw) {
   if (m.t === "chunk" && typeof m.id === "number" && typeof m.d === "string") {
     const buf = conn.buf[m.id] || (conn.buf[m.id] = { n: m.n || 0, parts: [] });
     buf.parts[m.i] = m.d;
+    conn.recv = (conn.recv || 0) + m.d.length;
+    if (!(buf.n && buf.parts.filter((p) => typeof p === "string").length === buf.n))
+      syncStatus(`Syncing\u2026 ${Math.round(conn.recv / 1024)} KB received`);
     if (
       buf.n &&
       buf.parts.filter((p) => typeof p === "string").length === buf.n
@@ -7327,6 +7562,12 @@ async function syncHandle(conn, data) {
   if (msg.t === "hello") {
     conn.peer = msg;
     syncShowConnected(conn);
+    /* one-code sessions merge automatically: the joining device starts
+       the two-way merge, the host answers with its merged snapshot */
+    if (conn.auto && conn.role === "guest" && conn.ch && conn.ch.readyState === "open") {
+      syncStatus("Verified \u2014 combining both libraries\u2026");
+      await syncSend(conn, { t: "req", mode: "merge", snap: syncSnapshot() });
+    }
     return;
   }
   if (msg.t === "req") {
@@ -7399,7 +7640,7 @@ function syncWatch(conn) {
       if (st === "connected") syncStatus("Devices linked \u2026");
       else if (st === "failed") {
         syncErr(
-          "The two devices could not reach each other. Easiest fix: connect both to the SAME Wi-Fi network and try again. Some office or public networks block direct connections entirely."
+          "The two devices could not link up directly. Easiest fixes: connect both to the SAME Wi-Fi network, or try again \u2014 then sync. Some office, university or public networks block direct connections entirely; a mobile hotspot works."
         );
         syncStatus("");
       }
@@ -7425,6 +7666,7 @@ function syncShowConnected(conn) {
   if (!acts) return;
   if (flow) flow.hidden = true; /* the code exchange is over - step aside */
   acts.hidden = false;
+  if (safety) safety.hidden = false;
   if (peer) {
     peer.textContent = `Connected to ${conn.peer?.name || "device"} \u00b7 ${
       conn.peer?.counts?.pages ?? "?"
@@ -7436,7 +7678,16 @@ function syncShowConnected(conn) {
       if (s) s.textContent = code;
     });
   }
-  syncStatus("Choose how to combine the two devices below.");
+  const lbl = modalForm.querySelector("#sync-safety span");
+  if (lbl)
+    lbl.textContent = conn.auto
+      ? "Verified \u2014 both devices used the same sync code"
+      : "Safety code (must match on both devices)";
+  syncStatus(
+    conn.auto
+      ? "Verified \u2014 syncing your libraries\u2026"
+      : "Choose how to combine the two devices below."
+  );
 }
 
 async function syncCreateInvite(pass) {
@@ -7482,6 +7733,40 @@ function syncErr(text) {
   }
 }
 
+function syncErrorText(e) {
+  const m = String((e && e.message) || e);
+  if (m === "relay-unreachable")
+    return "Can't reach the sync relay \u2014 check your internet connection and try again. (The relay only helps the devices find each other \u2014 your data never touches it.)";
+  if (m === "id-taken")
+    return "This code is already in use \u2014 press \u201cShow my code\u201d to get a fresh one.";
+  if (m === "relay-error")
+    return "The sync relay refused the connection \u2014 please try again in a moment.";
+  if (m === "no-answer")
+    return "The other device didn't answer. Make sure it is showing its sync code right now, then try again.";
+  return "Sync failed: " + m;
+}
+
+/* shared action buttons once two devices are connected */
+function syncWireActions(conn) {
+  $("#sync-merge", modalForm).onclick = async () => {
+    if (!conn.ch || conn.ch.readyState !== "open") return;
+    syncStatus("Merging\u2026");
+    await syncSend(conn, { t: "req", mode: "merge", snap: syncSnapshot() });
+  };
+  $("#sync-send", modalForm).onclick = async () => {
+    if (!conn.ch || conn.ch.readyState !== "open") return;
+    if (!confirm("Replace the OTHER device's library with this one?")) return;
+    syncStatus("Sending\u2026");
+    await syncSend(conn, { t: "push", mode: "send", snap: syncSnapshot() });
+  };
+  $("#sync-take", modalForm).onclick = async () => {
+    if (!conn.ch || conn.ch.readyState !== "open") return;
+    if (!confirm("Replace THIS device's library with the other device's?")) return;
+    syncStatus("Receiving\u2026");
+    await syncSend(conn, { t: "req", mode: "pull" });
+  };
+}
+
 function syncDialog() {
   if (typeof RTCPeerConnection === "undefined") {
     openModal(`
@@ -7497,20 +7782,188 @@ function syncDialog() {
     $("#sync-close", modalForm).onclick = () => modal.close();
     return;
   }
+  if (typeof WebSocket === "undefined" || typeof crypto === "undefined" || !crypto.subtle) {
+    openModal(`
+      <div class="modal-inner">
+        <h2>Sync devices</h2>
+        <p class="hint">This browser cannot open the connection helper
+        (no secure WebSocket or WebCrypto). Try a current version of Chrome,
+        Edge, Firefox or Safari.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="sync-close">Close</button>
+        </div>
+      </div>`);
+    $("#sync-close", modalForm).onclick = () => modal.close();
+    return;
+  }
   openModal(`
     <div class="modal-inner">
       <h2>Sync devices</h2>
-      <p class="hint">Connect two devices <strong>directly</strong> \u2014 over the
-      same Wi-Fi or the internet. No account, no server in between: the data
-      travels encrypted from device to device. One device <strong>shows a
-      code</strong>, the other <strong>types it in</strong> \u2014 that's all.</p>
+      <p class="hint">Your data travels <strong>directly</strong> between the
+      devices \u2014 over the same Wi-Fi or the internet \u2014 and is
+      <strong>end-to-end encrypted</strong> with a key derived from a sync
+      code. One device <strong>shows the code</strong>, the other
+      <strong>types it in</strong>: the devices find each other, verify the
+      code and merge your libraries automatically. No accounts, nothing in
+      any cloud.</p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="sync-close">Cancel</button>
+        <button type="button" class="btn btn-primary" id="sync-create">Show my code</button>
+        <button type="button" class="btn btn-primary" id="sync-join">I have a code</button>
+      </div>
+      <p class="hint" id="sync-err" hidden></p>
+      <div id="sync-flow"></div>
+      <div class="sync-safety" id="sync-safety" hidden>
+        <span>Verified \u2014 both devices used the same sync code</span>
+        <strong>\u2014\u2014\u2014</strong>
+      </div>
+      <p class="hint" id="sync-peer" style="margin:0.5rem 0 0;"></p>
+      <div id="sync-actions" hidden>
+        <p class="hint">Your libraries are merged automatically. <strong>Advanced</strong> below can replace one side's library instead.</p>
+        <details id="sync-advanced">
+          <summary>Advanced</summary>
+          <div class="modal-actions" style="flex-wrap:wrap;">
+            <button type="button" class="btn btn-ghost" id="sync-merge">Merge again</button>
+            <button type="button" class="btn btn-ghost" id="sync-send">Replace their library</button>
+            <button type="button" class="btn btn-ghost" id="sync-take">Replace this library</button>
+          </div>
+          <p class="hint"><strong>Merge</strong> combines both libraries (nothing
+          is deleted; a card that differs keeps its more-studied version).
+          Settings like the theme stay per-device.</p>
+        </details>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-danger" id="sync-disc">Disconnect</button>
+        </div>
+      </div>
+      <p class="hint" id="sync-status" style="margin:0.35rem 0 0;"></p>
+      <p class="hint" style="margin:0.75rem 0 0;">
+        <a href="#" id="sync-manual">Connection problems? Use manual connection codes instead</a>
+      </p>
+    </div>`);
+
+  $("#sync-close", modalForm).onclick = () => {
+    syncClose(syncConn);
+    modal.close();
+  };
+  $("#sync-disc", modalForm).onclick = () => {
+    syncClose(syncConn);
+    modal.close();
+    toast("Sync disconnected");
+  };
+  $("#sync-manual", modalForm).onclick = (e) => {
+    e.preventDefault();
+    syncClose(syncConn);
+    syncConn = null;
+    syncDialogManual();
+  };
+
+  const flow = $("#sync-flow", modalForm);
+
+  $("#sync-create", modalForm).onclick = async () => {
+    syncClose(syncConn);
+    syncConn = null;
+    try {
+      syncErr("");
+      flow.hidden = false;
+      flow.innerHTML = `<p class="hint">Preparing your code\u2026</p>`;
+      const code = syncMakeCode();
+      const conn = await syncHostCode(code, { status: (t) => syncStatus(t) });
+      syncConn = conn;
+      flow.innerHTML = `
+        <div class="field">
+          <label for="sync-code-out">Your sync code \u2014 enter it on the other device (already copied)</label>
+          <textarea class="sync-code sync-code-big" id="sync-code-out" readonly></textarea>
+          <button type="button" class="btn btn-ghost" id="sync-copy" style="margin-top:0.35rem;">Copy again</button>
+        </div>
+        <ol class="sync-steps">
+          <li>Open Flashy on the other device</li>
+          <li>Tap the sync button on the left rail</li>
+          <li>Choose <strong>I have a code</strong> and type this code \u2014 the devices connect and merge on their own</li>
+        </ol>
+        <p class="hint">Both devices need internet. Your data itself never
+        passes through the helper \u2014 it travels directly between the
+        devices, encrypted with a key derived from this code.</p>`;
+      const out = $("#sync-code-out", modalForm);
+      out.value = code;
+      out.addEventListener("focus", () => out.select());
+      out.addEventListener("click", () => out.select());
+      syncCopyText(code);
+      toast("Code copied - enter it on the other device");
+      $("#sync-copy", modalForm).onclick = () => {
+        const done = syncCopyText(code);
+        toast(done ? "Code copied" : "Select the code and copy it manually");
+      };
+      syncWireActions(conn);
+      syncStatus("Waiting for the other device\u2026");
+    } catch (e) {
+      flow.hidden = true;
+      syncErr(syncErrorText(e));
+    }
+  };
+
+  $("#sync-join", modalForm).onclick = () => {
+    syncClose(syncConn);
+    syncConn = null;
+    syncErr("");
+    flow.hidden = false;
+    flow.innerHTML = `
       <div class="field">
-        <label for="sync-pass">Step 1 \u00b7 Sync passphrase (same on both devices)</label>
+        <label for="sync-code-in">Type the code shown on the other device</label>
+        <input id="sync-code-in" type="text" autocomplete="off" autocapitalize="characters"
+               spellcheck="false" placeholder="XXXX-XXXX-XXXX" class="sync-code-in" />
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary" id="sync-connect">Connect</button>
+      </div>
+      <p class="hint">As soon as the code is complete, the devices find each
+      other, verify the code and merge your libraries automatically.</p>`;
+    const input = $("#sync-code-in", modalForm);
+    input.addEventListener("focus", () => input.select());
+    let joining = false;
+    const tryJoin = async () => {
+      if (joining) return;
+      const code = syncNormCode(input.value);
+      if (!code) {
+        if (input.value.trim().length >= 6)
+          syncErr("That doesn't look like a sync code \u2014 it uses A\u2013Z (without I, L, O) and the digits 2\u20139.");
+        return;
+      }
+      if (code.length !== 12) {
+        if (input.value.trim().length >= 12)
+          syncErr("A sync code has 12 characters \u2014 please check for typos.");
+        return;
+      }
+      joining = true;
+      syncErr("");
+      try {
+        const conn = await syncGuestCode(code, { status: (t) => syncStatus(t) });
+        syncConn = conn;
+        syncWireActions(conn);
+        flow.hidden = true;
+      } catch (e) {
+        joining = false;
+        syncErr(syncErrorText(e));
+      }
+    };
+    input.addEventListener("input", () => tryJoin()); /* tryJoin shows typo hints while typing */
+    $("#sync-connect", modalForm).onclick = tryJoin;
+  };
+}
+
+/* fallback for blocked helpers or air-gapped LANs: the classic
+   invite/reply codes, protected by a passphrase */
+function syncDialogManual() {
+  openModal(`
+    <div class="modal-inner">
+      <h2>Manual connection</h2>
+      <p class="hint">For networks where the automatic connection fails:
+      exchange two longer codes between the devices by hand. The passphrase
+      still encrypts everything end-to-end (AES-256-GCM, PBKDF2 with
+      200 000 rounds) and never leaves your devices.</p>
+      <div class="field">
+        <label for="sync-pass">Sync passphrase (same on both devices)</label>
         <input id="sync-pass" type="password" autocomplete="off"
                placeholder="Pick a long passphrase" />
-        <p class="hint">The passphrase never leaves your devices. It encrypts
-        everything end-to-end (AES-256-GCM, PBKDF2 with 200 000 rounds);
-        devices with different passphrases cannot connect.</p>
       </div>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="sync-close">Cancel</button>
@@ -7560,26 +8013,6 @@ function syncDialog() {
     return pass;
   };
 
-  const wireActions = (conn) => {
-    $("#sync-merge", modalForm).onclick = async () => {
-      if (!conn.ch || conn.ch.readyState !== "open") return;
-      syncStatus("Merging\u2026");
-      await syncSend(conn, { t: "req", mode: "merge", snap: syncSnapshot() });
-    };
-    $("#sync-send", modalForm).onclick = async () => {
-      if (!conn.ch || conn.ch.readyState !== "open") return;
-      if (!confirm("Replace the OTHER device's library with this one?")) return;
-      syncStatus("Sending\u2026");
-      await syncSend(conn, { t: "push", mode: "send", snap: syncSnapshot() });
-    };
-    $("#sync-take", modalForm).onclick = async () => {
-      if (!conn.ch || conn.ch.readyState !== "open") return;
-      if (!confirm("Replace THIS device's library with the other device's?")) return;
-      syncStatus("Receiving\u2026");
-      await syncSend(conn, { t: "req", mode: "pull" });
-    };
-  };
-
   $("#sync-create", modalForm).onclick = async () => {
     const pass = readPass();
     if (!pass) return;
@@ -7607,7 +8040,6 @@ function syncDialog() {
         code box selects everything.</p>`;
       const out = $("#sync-code-out", modalForm);
       out.value = conn.code;
-      /* tapping the readonly box selects the whole code - one tap, long-press copy */
       out.addEventListener("focus", () => out.select());
       out.addEventListener("click", () => out.select());
       syncCopyText(conn.code);
@@ -7616,12 +8048,10 @@ function syncDialog() {
         const done = syncCopyText(conn.code);
         toast(done ? "Code copied" : "Select the code and copy it manually");
       };
-      /* pasting the reply connects automatically - no extra button needed */
-      const codeIn = $("#sync-code-in", modalForm);
       let settled = false;
       const tryConnect = async () => {
         if (settled) return;
-        const reply = codeIn.value.trim();
+        const reply = $("#sync-code-in", modalForm).value.trim();
         if (!reply) return;
         try {
           const ans = syncUnpack(reply);
@@ -7634,8 +8064,8 @@ function syncDialog() {
           /* still typing or a stray character - wait for a clean paste */
         }
       };
-      codeIn.addEventListener("input", tryConnect);
-      codeIn.addEventListener("focus", () => codeIn.select());
+      $("#sync-code-in", modalForm).addEventListener("input", tryConnect);
+      $("#sync-code-in", modalForm).addEventListener("focus", (e) => e.target.select());
       $("#sync-connect", modalForm).onclick = async () => {
         try {
           const reply = $("#sync-code-in", modalForm).value;
@@ -7648,7 +8078,7 @@ function syncDialog() {
           syncErr("That reply code could not be read. Paste the full code from the other device.");
         }
       };
-      wireActions(conn);
+      syncWireActions(conn);
       syncErr("");
       syncStatus("Send the code, then paste the reply here.");
     } catch (e) {
@@ -7703,7 +8133,7 @@ function syncDialog() {
           const done = syncCopyText(conn.code);
           toast(done ? "Reply copied" : "Select the code and copy it manually");
         };
-        wireActions(conn);
+        syncWireActions(conn);
         syncErr("");
         syncStatus("Waiting for the other device\u2026");
       } catch (e) {
@@ -7732,6 +8162,14 @@ window.__sync = {
   syncCopyText,
   b64enc,
   b64dec,
+  syncMakeCode,
+  syncNormCode,
+  syncRoomIds,
+  syncKeyFromCode,
+  syncRelayOpen,
+  syncHostCode,
+  syncGuestCode,
+  syncErrorText,
 };
 
 /* permanent backup rail */

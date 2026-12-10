@@ -6812,7 +6812,9 @@ function syncUnpack(code) {
 function syncIceDone(pc) {
   if (pc.iceGatheringState === "complete") return Promise.resolve();
   return new Promise((res) => {
-    const to = setTimeout(res, 3000);
+    /* STUN answers can be slow - cutting gathering short would ship an SDP
+       without the candidates needed to reach the other device */
+    const to = setTimeout(res, 8000);
     const fn = () => {
       if (pc.iceGatheringState === "complete") {
         clearTimeout(to);
@@ -6842,6 +6844,7 @@ function syncStatus(text) {
 }
 
 async function syncSend(conn, obj) {
+  if (!conn.ch || conn.ch.readyState !== "open") return;
   const enc = await syncEncrypt(conn.key, obj);
   const data = JSON.stringify(enc);
   const split = syncSplit(data);
@@ -6849,20 +6852,35 @@ async function syncSend(conn, obj) {
     conn.ch.send(JSON.stringify({ t: "one", d: data }));
     return;
   }
-  conn.ch.send(
-    JSON.stringify({ t: "chunk", id: conn.cid++, n: split.n, parts: split.parts })
-  );
+  /* each part travels as its OWN data-channel message: a single message
+     carrying every part would blow past the ~256 KB SCTP message limit and
+     fail silently on larger libraries */
+  const id = conn.cid++;
+  for (let i = 0; i < split.parts.length; i++) {
+    conn.ch.send(
+      JSON.stringify({ t: "chunk", id, i, n: split.n, d: split.parts[i] })
+    );
+    if (i % 8 === 7) await new Promise((r) => setTimeout(r, 0)); /* let the channel drain */
+  }
 }
 
 function syncFeed(conn, raw) {
   let m;
   try { m = JSON.parse(raw); } catch { return; }
   if (m.t === "one") {
-    syncHandle(conn, m.d);
+    Promise.resolve(syncHandle(conn, m.d)).catch(() => {});
     return;
   }
-  if (m.t === "chunk" && Array.isArray(m.parts)) {
-    syncHandle(conn, syncJoin(m.parts));
+  if (m.t === "chunk" && typeof m.id === "number" && typeof m.d === "string") {
+    const buf = conn.buf[m.id] || (conn.buf[m.id] = { n: m.n || 0, parts: [] });
+    buf.parts[m.i] = m.d;
+    if (
+      buf.n &&
+      buf.parts.filter((p) => typeof p === "string").length === buf.n
+    ) {
+      delete conn.buf[m.id];
+      Promise.resolve(syncHandle(conn, buf.parts.join(""))).catch(() => {});
+    }
   }
 }
 
@@ -6918,6 +6936,46 @@ async function syncHandle(conn, data) {
   }
 }
 
+/* a copy helper that also works where the async clipboard API is missing
+   (older WebViews, non-secure contexts) */
+function syncCopyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const done = document.execCommand("copy");
+    ta.remove();
+    return done;
+  } catch {
+    return false;
+  }
+}
+
+/* surface connection problems instead of failing silently */
+function syncWatch(conn) {
+  try {
+    conn.pc.onconnectionstatechange = () => {
+      const st = conn.pc.connectionState;
+      if (st === "connected") syncStatus("Devices linked \u2026");
+      else if (st === "failed") {
+        syncErr(
+          "The two devices could not reach each other. Easiest fix: connect both to the SAME Wi-Fi network and try again. Some office or public networks block direct connections entirely."
+        );
+        syncStatus("");
+      }
+    };
+  } catch {}
+}
+
 function syncWireChannel(conn, ch) {
   conn.ch = ch;
   ch.onopen = () => {
@@ -6932,7 +6990,9 @@ function syncShowConnected(conn) {
   const safety = modalForm.querySelector("#sync-safety");
   const peer = modalForm.querySelector("#sync-peer");
   const acts = modalForm.querySelector("#sync-actions");
+  const flow = modalForm.querySelector("#sync-flow");
   if (!acts) return;
+  if (flow) flow.hidden = true; /* the code exchange is over - step aside */
   acts.hidden = false;
   if (peer) {
     peer.textContent = `Connected to ${conn.peer?.name || "device"} \u00b7 ${
@@ -6957,6 +7017,7 @@ async function syncCreateInvite(pass) {
     conn,
     pc.createDataChannel("flashy", { ordered: true })
   );
+  syncWatch(conn);
   await pc.setLocalDescription(await pc.createOffer());
   await syncIceDone(pc);
   conn.code = syncPack({
@@ -6974,6 +7035,7 @@ async function syncAcceptInvite(pass, inviteCode) {
   const pc = new RTCPeerConnection({ iceServers: SYNC_ICE });
   const conn = { pc, ch: null, key, peer: null, buf: {}, cid: 0 };
   pc.ondatachannel = (e) => syncWireChannel(conn, e.channel);
+  syncWatch(conn);
   await pc.setRemoteDescription({ type: "offer", sdp: inv.sdp });
   await pc.setLocalDescription(await pc.createAnswer());
   await syncIceDone(pc);
@@ -7007,11 +7069,12 @@ function syncDialog() {
   openModal(`
     <div class="modal-inner">
       <h2>Sync devices</h2>
-      <p class="hint">Connect two devices <strong>directly</strong> - over the
-      local network or the internet. No account, no server in between: the
-      data travels encrypted from device to device.</p>
+      <p class="hint">Connect two devices <strong>directly</strong> \u2014 over the
+      same Wi-Fi or the internet. No account, no server in between: the data
+      travels encrypted from device to device. One device <strong>shows a
+      code</strong>, the other <strong>types it in</strong> \u2014 that's all.</p>
       <div class="field">
-        <label for="sync-pass">Sync passphrase (same on both devices)</label>
+        <label for="sync-pass">Step 1 \u00b7 Sync passphrase (same on both devices)</label>
         <input id="sync-pass" type="password" autocomplete="off"
                placeholder="Pick a long passphrase" />
         <p class="hint">The passphrase never leaves your devices. It encrypts
@@ -7020,8 +7083,8 @@ function syncDialog() {
       </div>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="sync-close">Cancel</button>
-        <button type="button" class="btn btn-primary" id="sync-create">Create invite</button>
-        <button type="button" class="btn btn-primary" id="sync-join">Join with invite</button>
+        <button type="button" class="btn btn-primary" id="sync-create">Show my code</button>
+        <button type="button" class="btn btn-primary" id="sync-join">I have a code</button>
       </div>
       <p class="hint" id="sync-err" hidden></p>
       <div id="sync-flow"></div>
@@ -7091,33 +7154,63 @@ function syncDialog() {
     if (!pass) return;
     const flow = $("#sync-flow", modalForm);
     try {
+      syncStatus("Preparing your code\u2026");
       const conn = await syncCreateInvite(pass);
       syncConn = conn;
+      flow.hidden = false;
       flow.innerHTML = `
         <div class="field">
-          <label for="sync-code-out">1. Send this invite code to your other device</label>
+          <label for="sync-code-out">Step 2 \u00b7 Send this code to your other device (already copied)</label>
           <textarea class="sync-code" id="sync-code-out" readonly></textarea>
-          <button type="button" class="btn btn-ghost" id="sync-copy" style="margin-top:0.35rem;">Copy invite</button>
+          <button type="button" class="btn btn-ghost" id="sync-copy" style="margin-top:0.35rem;">Copy again</button>
         </div>
         <div class="field">
-          <label for="sync-code-in">2. Paste the reply code from the other device</label>
+          <label for="sync-code-in">Step 3 \u00b7 Paste the code that comes back \u2014 connecting starts automatically</label>
           <textarea class="sync-code" id="sync-code-in" placeholder="Paste the reply here"></textarea>
         </div>
         <div class="modal-actions">
-          <button type="button" class="btn btn-primary" id="sync-connect">Connect</button>
+          <button type="button" class="btn btn-primary" id="sync-connect">Connect now</button>
         </div>
-        <p class="hint">Exchange the codes over any channel you like - the data
-        itself stays end-to-end encrypted with your passphrase.</p>`;
-      $("#sync-code-out", modalForm).value = conn.code;
+        <p class="hint">Send the code with any messenger or email \u2014 the data
+        itself stays end-to-end encrypted with your passphrase. Tapping the
+        code box selects everything.</p>`;
+      const out = $("#sync-code-out", modalForm);
+      out.value = conn.code;
+      /* tapping the readonly box selects the whole code - one tap, long-press copy */
+      out.addEventListener("focus", () => out.select());
+      out.addEventListener("click", () => out.select());
+      syncCopyText(conn.code);
+      toast("Code copied - send it to the other device");
       $("#sync-copy", modalForm).onclick = () => {
-        navigator.clipboard?.writeText(conn.code);
-        toast("Invite copied");
+        const done = syncCopyText(conn.code);
+        toast(done ? "Code copied" : "Select the code and copy it manually");
       };
+      /* pasting the reply connects automatically - no extra button needed */
+      const codeIn = $("#sync-code-in", modalForm);
+      let settled = false;
+      const tryConnect = async () => {
+        if (settled) return;
+        const reply = codeIn.value.trim();
+        if (!reply) return;
+        try {
+          const ans = syncUnpack(reply);
+          if (ans.t !== "a") return;
+          settled = true;
+          await conn.pc.setRemoteDescription({ type: "answer", sdp: ans.sdp });
+          syncErr("");
+          syncStatus("Connecting\u2026");
+        } catch {
+          /* still typing or a stray character - wait for a clean paste */
+        }
+      };
+      codeIn.addEventListener("input", tryConnect);
+      codeIn.addEventListener("focus", () => codeIn.select());
       $("#sync-connect", modalForm).onclick = async () => {
         try {
           const reply = $("#sync-code-in", modalForm).value;
           const ans = syncUnpack(reply);
           if (ans.t !== "a") throw new Error("not a reply code");
+          settled = true;
           await conn.pc.setRemoteDescription({ type: "answer", sdp: ans.sdp });
           syncStatus("Connecting\u2026");
         } catch (e) {
@@ -7125,6 +7218,8 @@ function syncDialog() {
         }
       };
       wireActions(conn);
+      syncErr("");
+      syncStatus("Send the code, then paste the reply here.");
     } catch (e) {
       syncErr("Could not create an invite: " + (e && e.message ? e.message : e));
     }
@@ -7134,38 +7229,60 @@ function syncDialog() {
     const pass = readPass();
     if (!pass) return;
     const flow = $("#sync-flow", modalForm);
+    flow.hidden = false;
     flow.innerHTML = `
       <div class="field">
-        <label for="sync-code-in">Paste the invite code from the other device</label>
-        <textarea class="sync-code" id="sync-code-in" placeholder="Paste the invite here"></textarea>
+        <label for="sync-code-in">Step 2 \u00b7 Paste the code from the other device \u2014 the reply is generated automatically</label>
+        <textarea class="sync-code" id="sync-code-in" placeholder="Paste the code here"></textarea>
       </div>
       <div class="modal-actions">
-        <button type="button" class="btn btn-primary" id="sync-answer">Generate reply</button>
+        <button type="button" class="btn btn-primary" id="sync-answer">Generate reply now</button>
       </div>
       <div class="field" id="sync-reply-wrap" hidden>
-        <label for="sync-code-out">Send this reply code back</label>
+        <label for="sync-code-out">Step 3 \u00b7 Send this reply back (already copied)</label>
         <textarea class="sync-code" id="sync-code-out" readonly></textarea>
-        <button type="button" class="btn btn-ghost" id="sync-copy" style="margin-top:0.35rem;">Copy reply</button>
+        <button type="button" class="btn btn-ghost" id="sync-copy" style="margin-top:0.35rem;">Copy again</button>
       </div>
-      <p class="hint">Connection starts as soon as the other device pastes your reply.</p>`;
-    $("#sync-answer", modalForm).onclick = async () => {
+      <p class="hint">As soon as the other device pastes your reply, the two
+      devices connect on their own \u2014 you'll both see a safety code.</p>`;
+    const invIn = $("#sync-code-in", modalForm);
+    const outWrap = $("#sync-reply-wrap", modalForm);
+    const out = $("#sync-code-out", modalForm);
+    let answered = false;
+    const answerFromInvite = async () => {
+      if (answered) return;
+      const invite = invIn.value.trim();
+      if (!invite) return;
       try {
-        const invite = $("#sync-code-in", modalForm).value;
+        syncUnpack(invite);
+      } catch {
+        return; /* still typing - wait for a clean paste */
+      }
+      answered = true;
+      try {
         const conn = await syncAcceptInvite(pass, invite);
         syncConn = conn;
-        $("#sync-reply-wrap", modalForm).hidden = false;
-        $("#sync-code-out", modalForm).value = conn.code;
+        outWrap.hidden = false;
+        out.value = conn.code;
+        out.addEventListener("focus", () => out.select());
+        out.addEventListener("click", () => out.select());
+        syncCopyText(conn.code);
+        toast("Reply copied - send it back");
         $("#sync-copy", modalForm).onclick = () => {
-          navigator.clipboard?.writeText(conn.code);
-          toast("Reply copied");
+          const done = syncCopyText(conn.code);
+          toast(done ? "Reply copied" : "Select the code and copy it manually");
         };
         wireActions(conn);
         syncErr("");
         syncStatus("Waiting for the other device\u2026");
       } catch (e) {
-        syncErr("That invite code could not be read. Paste the full code - and check the passphrase.");
+        answered = false;
+        syncErr("That code could not be read. Paste the full code - and check that the passphrase matches.");
       }
     };
+    invIn.addEventListener("input", answerFromInvite);
+    invIn.addEventListener("focus", () => invIn.select());
+    $("#sync-answer", modalForm).onclick = answerFromInvite;
   };
 }
 
@@ -7179,6 +7296,9 @@ window.__sync = {
   syncApplySnap,
   syncSplit,
   syncJoin,
+  syncSend,
+  syncFeed,
+  syncCopyText,
   b64enc,
   b64dec,
 };

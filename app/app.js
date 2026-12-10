@@ -19,6 +19,8 @@ const esc = (s) => {
   return d.innerHTML;
 };
 
+const escAttr = (s) => esc(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
 const DAY = 86400000;
 const MIN = 60000;
 
@@ -559,7 +561,7 @@ function clozeParts(text) {
 
 function renderSide(text, revealIdx = -1) {
   let i = 0;
-  return esc(text)
+  const html = esc(text)
     .replace(CLOZE_RE, (_, a, b) => {
       const inner = a ?? b;
       const idx = i++;
@@ -569,6 +571,7 @@ function renderSide(text, revealIdx = -1) {
       return '<span class="cloze">[…]</span>';
     })
     .replace(/\n/g, "<br>");
+  return sideMediaHtml(html);
 }
 
 /* ---------- Multiline answers ----------
@@ -607,6 +610,7 @@ function backAnswerHtml(card) {
 /* ---------- Router / render ---------- */
 
 let renderedView = null;
+let docSelHandler = null; /* selectionchange wiring of the current editor toolbar */
 
 function render() {
   const viewChanged = !renderedView || !sameView(renderedView, view);
@@ -626,6 +630,7 @@ function render() {
   else if (view.name === "stats") renderStats(main);
   else if (view.name === "review") renderReview(main);
   if (viewChanged) main.scrollTop = 0;
+  Promise.resolve(hydrateMedia(main)).catch(() => {});
   pomoSync();
   renderedView = { ...view };
 }
@@ -1409,6 +1414,11 @@ function mdInline(s) {
   out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
   out = out.replace(/~~([^~]+)~~/g, "<del>$1</del>");
   out = out.replace(
+    /!\[([^\]]*)\]\(media:([A-Za-z0-9_-]+)\)/g,
+    (_m, name, id) =>
+      `<span class="doc-media" contenteditable="false" data-media="${escAttr(id)}" data-name="${escAttr(name)}"></span>`
+  );
+  out = out.replace(
     /!\[([^\]]*)\]\((https?:[^)\s]+)\)/g,
     '<img class="doc-img" src="$2" alt="$1" />'
   );
@@ -1418,6 +1428,21 @@ function mdInline(s) {
   );
   out = out.replace(CLOZE_RE, '<span class="cloze">$1</span>');
   return out;
+}
+
+/* inline markdown for an editor block; a paragraph that IS a bare link to a
+   known provider (YouTube, SoundCloud, ...) renders as an embed */
+function docInnerHtml(raw, bt) {
+  const inner = mdInline(docInnerOf(raw, bt));
+  if (bt === "p") {
+    const bare = inner.trim();
+    if (/^https?:\/\/\S+$/.test(bare)) {
+      const emb = mediaEmbedSrc(bare);
+      if (emb && emb.kind === "iframe")
+        return `<span class="doc-embed" contenteditable="false" data-embed="${escAttr(emb.src)}"></span>`;
+    }
+  }
+  return inner;
 }
 
 function mdBlocks(text) {
@@ -1753,7 +1778,11 @@ function domToMd(root) {
     if (n.nodeType === 3) return n.data.replace(/\u00a0/g, " ");
     if (n.nodeType !== 1) return "";
     const kids = () => [...n.childNodes].map(walk).join("");
+    if (n.classList && n.classList.contains("doc-media"))
+      return `![${n.dataset.name || ""}](media:${n.dataset.media})`;
+    if (n.classList && n.classList.contains("doc-embed")) return n.dataset.embed || "";
     switch (n.tagName) {
+      case "IMG": return `![${n.getAttribute("alt") || ""}](${n.getAttribute("src") || ""})`;
       case "BR": return " ";
       case "B":
       case "STRONG": { const s = kids(); return s ? `**${s}**` : ""; }
@@ -1804,6 +1833,11 @@ const DOC_SHORTCUTS = [
 
 const DOC_SLASH_ITEMS = [
   ["p", "Text", "Plain paragraph"],
+  ["bold", "Bold", "**bold**"],
+  ["italic", "Italic", "*italic*"],
+  ["link", "Link", "[text](url)"],
+  ["image", "Image or file", "picture, audio, video, PDF"],
+  ["embed", "Embed link", "YouTube, Vimeo, SoundCloud, Spotify"],
   ["h1", "Heading 1", "Big section title"],
   ["h2", "Heading 2", "Section title"],
   ["h3", "Heading 3", "Small title"],
@@ -1816,6 +1850,8 @@ const DOC_SLASH_ITEMS = [
   ["card", "Flashcard", "Question >> Answer"],
   ["answer", "Answer item", "multiline flashcard answer"],
   ["cloze", "Cloze", "`deletion`"],
+  ["undo", "Undo", "Ctrl+Z"],
+  ["redo", "Redo", "Ctrl+Shift+Z"],
 ];
 
 function renderPage(main, page) {
@@ -1864,6 +1900,8 @@ function renderPage(main, page) {
 
       <div class="doc-editor" id="doc-editor">
         <div class="doc-surface" id="doc-surface"></div>
+        <input type="file" id="doc-media-file" hidden multiple
+               accept="image/*,audio/*,video/*,application/pdf" />
       </div>
 
 
@@ -1897,6 +1935,14 @@ function renderPage(main, page) {
             <button class="doc-btn" data-cmd="todo" title="To-do (Ctrl+Shift+9)">\u2610</button>
             <button class="doc-btn" data-cmd="quote" title="Quote (Ctrl+Shift+Q)">\u201c\u201d</button>
             <button class="doc-btn" data-cmd="link" title="Link (Ctrl+K)">Link</button>
+            <button class="doc-btn" data-cmd="media" title="Insert picture, audio, video or PDF">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="14" rx="2" />
+                <circle cx="8.5" cy="9.5" r="1.4" />
+                <path d="m21 15.5-4.2-4.2L8.5 19" />
+              </svg>
+            </button>
             <button class="doc-btn" data-cmd="cloze" title="Cloze deletion (Ctrl+Alt+C)">&#96;...&#96;</button>
             <button class="doc-btn" data-cmd="card" title="Flashcard: question &gt;&gt; answer (Ctrl+Alt+F)">&gt;&gt;</button>
             <button class="doc-btn" data-cmd="hr" title="Divider (Ctrl+Alt+-)">\u2500\u2500</button>
@@ -1957,7 +2003,10 @@ function renderPage(main, page) {
     const open = cardsViewOpen;
     cardsView.classList.toggle("open", open);
     cardsViewHead.setAttribute("aria-expanded", String(open));
-    if (open && !cardsView.hidden) cardsViewBody.innerHTML = previewCardsHtml(cs);
+    if (open && !cardsView.hidden) {
+      cardsViewBody.innerHTML = previewCardsHtml(cs);
+      hydrateMedia(cardsViewBody).catch(() => {});
+    }
   }
   let lines = page.content.split("\n");
   if (!lines.length) lines = [""];
@@ -2085,7 +2134,7 @@ function renderPage(main, page) {
         wrap.appendChild(check);
         wrap.classList.toggle("done", !!b.done);
       }
-      txt.innerHTML = mdInline(docInnerOf(lines[b.start], b.btype));
+      txt.innerHTML = docInnerHtml(lines[b.start], b.btype);
     } else {
       txt.textContent = rawGroupText(b);
     }
@@ -2099,6 +2148,7 @@ function renderPage(main, page) {
     const blocks = computeBlocks();
     if (!blocks.length) lines = [""], blocks.push(computeBlocks()[0]);
     blocks.forEach((b, i) => surface.appendChild(buildBlockEl(b, i === 0)));
+    hydrateMedia(surface).catch(() => {});
     if (focus) {
       const el = surface.querySelector(`.doc-block-text[data-start="${focus.line}"]`);
       if (el) {
@@ -2113,8 +2163,9 @@ function renderPage(main, page) {
     const txt = wrap.querySelector(".doc-block-text");
     if (!txt) return;
     if (wrap.dataset.kind === "md") {
-      txt.innerHTML = mdInline(
-        docInnerOf(lines[+wrap.dataset.start] ?? "", btypeOfWrap(wrap))
+      txt.innerHTML = docInnerHtml(
+        lines[+wrap.dataset.start] ?? "",
+        btypeOfWrap(wrap)
       );
     } else {
       txt.textContent = rawGroupText({
@@ -2185,6 +2236,39 @@ function renderPage(main, page) {
     syncHistoryButtons();
   }
   window.__docFlush = flushDoc;
+
+  /* drop in uploaded media as ![name](media:ID) lines right where the user is */
+  async function insertMediaFiles(fileList) {
+    const files = [...(fileList || [])].slice(0, 10);
+    if (!files.length) return;
+    const refs = [];
+    for (const f of files) {
+      const rec = await mediaPut(f);
+      if (rec) refs.push(`![${rec.name}](media:${rec.id})`);
+    }
+    if (!refs.length) return;
+    const txt =
+      lastTxt && lastTxt.isConnected
+        ? lastTxt
+        : surface.querySelector(".doc-block-text");
+    let start = txt ? +txt.closest(".doc-block").dataset.start : lines.length - 1;
+    const cur = txt ? domToMd(txt) : "";
+    if (cur.trim()) {
+      lines.splice(start + 1, 0, ...refs);
+      renderBlocks({ line: start + refs.length, pos: "end" });
+    } else {
+      lines.splice(start, 1, ...refs);
+      renderBlocks({ line: start + refs.length - 1, pos: "end" });
+    }
+    lastTxt = null;
+    queueSave();
+    status.textContent = "Media added";
+  }
+  $("#doc-media-file", main).addEventListener("change", async (e) => {
+    const fl = e.target.files;
+    e.target.value = "";
+    await insertMediaFiles(fl);
+  });
 
   function applyHistorySnapshot(content) {
     lines = content.split("\n");
@@ -2290,6 +2374,29 @@ function renderPage(main, page) {
     } else if (key === "cloze") {
       lines[start] = "`...`";
       renderBlocks({ line: start + 1, pos: "end" });
+    } else if (key === "bold" || key === "italic" || key === "link") {
+      /* inline styles from the menu wrap the current block's text */
+      const rest = domToMd(txt).replace(/^\/\S*\s?/, "") || "text";
+      const marks = { bold: ["**", "**"], italic: ["*", "*"], link: ["[", "](https://)"] }[key];
+      lines[start] = prefixOf(wrap) + marks[0] + rest + marks[1];
+      renderBlocks({ line: start, pos: "end" });
+    } else if (key === "image") {
+      const rest = domToMd(txt).replace(/^\/\S*\s?/, "").trim();
+      lines[start] = prefixOf(wrap) + rest;
+      renderBlocks({ line: start, pos: "end" });
+      const inp = $("#doc-media-file", main);
+      if (inp) {
+        inp.value = "";
+        inp.click();
+      }
+    } else if (key === "embed") {
+      const rest = domToMd(txt).replace(/^\/\S*\s?/, "").trim();
+      lines[start] = prefixOf(wrap) + (mediaEmbedSrc(rest) ? rest : "https://");
+      renderBlocks({ line: start, pos: "end" });
+    } else if (key === "undo") {
+      undoDoc();
+    } else if (key === "redo") {
+      redoDoc();
     } else {
       lines[start] = docBlockPrefix(key) + "";
       renderBlocks({ line: start, pos: "end" });
@@ -2478,6 +2585,14 @@ function renderPage(main, page) {
       queueSave();
     };
     switch (cmd) {
+      case "media": {
+        const inp = $("#doc-media-file", main);
+        if (inp) {
+          inp.value = "";
+          inp.click();
+        }
+        return;
+      }
       case "undo":
         undoDoc();
         return;
@@ -2553,6 +2668,13 @@ function renderPage(main, page) {
   });
 
   surface.addEventListener("paste", (e) => {
+    const files = e.clipboardData && e.clipboardData.files;
+    if (files && files.length) {
+      /* pasted screenshots / audio / PDFs become media blocks */
+      e.preventDefault();
+      insertMediaFiles(files);
+      return;
+    }
     const txt = e.target.closest?.(".doc-block-text");
     if (!txt) return;
     e.preventDefault();
@@ -2726,6 +2848,11 @@ function renderPage(main, page) {
     e.dataTransfer.effectAllowed = "move";
   });
   surface.addEventListener("dragover", (e) => {
+    if (!dragRange && e.dataTransfer && [...e.dataTransfer.types].includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      return;
+    }
     if (!dragRange) return;
     const wrap = e.target.closest?.(".doc-block");
     if (!wrap) return;
@@ -2739,6 +2866,11 @@ function renderPage(main, page) {
     wrap.classList.add(before ? "drop-above" : "drop-below");
   });
   surface.addEventListener("drop", (e) => {
+    if (!dragRange && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      e.preventDefault();
+      insertMediaFiles(e.dataTransfer.files);
+      return;
+    }
     if (!dragRange) return;
     const wrap = e.target.closest?.(".doc-block");
     e.preventDefault();
@@ -2787,6 +2919,26 @@ function renderPage(main, page) {
     }
   });
 
+  /* the formatting toolbar stays out of the way until text is selected */
+  const toolsEl = $("#doc-tools", main);
+  if (docSelHandler) document.removeEventListener("selectionchange", docSelHandler);
+  docSelHandler = () => {
+    if (!toolsEl.isConnected) return;
+    let on = false;
+    if (writeMode) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount && !sel.isCollapsed) {
+        const r = sel.getRangeAt(0);
+        on = surface.contains(r.commonAncestorContainer) || r.commonAncestorContainer === surface;
+      }
+    }
+    toolsEl.classList.toggle("show", on);
+  };
+  document.addEventListener("selectionchange", docSelHandler);
+  /* clicking a tool must not collapse the text selection */
+  toolsEl.addEventListener("mousedown", (e) => e.preventDefault());
+  $("#doc-media-file", main).classList.add("media-input");
+
   renderBlocks();
   syncHistoryButtons();
   refreshCardsView();
@@ -2805,6 +2957,7 @@ function renderPage(main, page) {
 
   const setMode = (m) => {
     writeMode = m === "write";
+    if (docSelHandler) docSelHandler();
     $("#doc-tab-write", main).classList.toggle("active", writeMode);
     $("#doc-tab-preview", main).classList.toggle("active", !writeMode);
     $("#doc-tools", main).style.display = writeMode ? "" : "none";
@@ -2953,10 +3106,12 @@ function renderPage(main, page) {
         end: +b.dataset.end,
       })),
     jumpToCard,
+    updateToolbarSel: () => docSelHandler && docSelHandler(),
+    insertFiles: (fl) => insertMediaFiles(fl),
   };
 }
 
-window.__doc = { docExtractCards, syncPageCards, renderDoc, docIsCardLine, backItems, stripItemPrefix, save, cardsToText, cardToLines };
+window.__doc = { docExtractCards, syncPageCards, renderDoc, docIsCardLine, backItems, stripItemPrefix, save, cardsToText, cardToLines, slashItems: DOC_SLASH_ITEMS };
 
 /* ---------- Review ---------- */
 
@@ -4356,7 +4511,14 @@ function stripImportHints(t) {
 }
 
 function stripInlineMd(t) {
-  return t
+  /* media refs survive card parsing: park them on real placeholders, since
+     wrapping alone would not stop the image-strip regex below */
+  const keep = [];
+  const parked = String(t).replace(
+    /!\[[^\]]*\]\(media:[^)]*\)/g,
+    (m) => `\u0001${keep.push(m) - 1}\u0001`
+  );
+  return parked
     .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/#\[\[[^\]]+\]\]/g, "")
@@ -4368,6 +4530,8 @@ function stripInlineMd(t) {
     .replace(/~~([^~]+)~~/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/ {2,}/g, " ")
+    .replace(/\u0001(\d+)\u0001/g, (_m, i) => keep[+i] ?? "")
+    .replace(/\u0001/g, "")
     .trim();
 }
 
@@ -6175,6 +6339,240 @@ function submitPomoSettings() {
 /* small hooks so the timer can be exercised in tests */
 window.__pomoTick = pomoTick;
 window.__pomoState = () => pomo;
+
+/* ---------- Media: images, audio, video and PDFs ----------
+   Files live in IndexedDB (localStorage is far too small) and are referenced
+   from page text and card text as ![name](media:ID). Bare links to YouTube,
+   Vimeo, SoundCloud, Spotify or a plain media file embed themselves - only
+   well-known providers, never arbitrary pages. */
+
+const MEDIA_DB_NAME = "flashy-media";
+const MEDIA_STORE = "media";
+const MEDIA_MAX_BYTES = 50 * 1024 * 1024;
+let mediaMem = null; /* in-memory fallback: private mode, old WebView, tests */
+
+function mediaDbOpen() {
+  return new Promise((resolve) => {
+    try {
+      if (!window.indexedDB) return resolve(null);
+      const req = window.indexedDB.open(MEDIA_DB_NAME, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore(MEDIA_STORE);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function mediaPut(file) {
+  if (!file) return null;
+  if (file.size > MEDIA_MAX_BYTES) {
+    toast("File too large - the limit is 50 MB per file");
+    return null;
+  }
+  const rec = {
+    id: "m" + uid(),
+    name: String(file.name || "file"),
+    mime: String(file.type || "application/octet-stream"),
+    size: file.size,
+    createdAt: Date.now(),
+    blob: file,
+  };
+  const db = await mediaDbOpen();
+  if (db) {
+    const okPut = await new Promise((resolve) => {
+      try {
+        const rq = db.transaction(MEDIA_STORE, "readwrite").objectStore(MEDIA_STORE).put(rec, rec.id);
+        rq.onsuccess = () => resolve(true);
+        rq.onerror = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+    if (okPut) return { id: rec.id, name: rec.name, mime: rec.mime };
+  }
+  if (!mediaMem) mediaMem = new Map();
+  mediaMem.set(rec.id, rec);
+  return { id: rec.id, name: rec.name, mime: rec.mime };
+}
+
+async function mediaGet(id) {
+  if (!id) return null;
+  const db = await mediaDbOpen();
+  if (db) {
+    const rec = await new Promise((resolve) => {
+      try {
+        const rq = db.transaction(MEDIA_STORE, "readonly").objectStore(MEDIA_STORE).get(String(id));
+        rq.onsuccess = () => resolve(rq.result ?? null);
+        rq.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (rec) return rec;
+  }
+  return mediaMem ? mediaMem.get(String(id)) || null : null;
+}
+
+async function mediaAll() {
+  const db = await mediaDbOpen();
+  if (db) {
+    const all = await new Promise((resolve) => {
+      try {
+        const rq = db.transaction(MEDIA_STORE, "readonly").objectStore(MEDIA_STORE).getAll();
+        rq.onsuccess = () => resolve(rq.result || []);
+        rq.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (all) return all;
+  }
+  return mediaMem ? [...mediaMem.values()] : [];
+}
+
+/* used by backup restore: re-creates the IndexedDB records from base64 */
+async function mediaRestore(entries) {
+  for (const e of Array.isArray(entries) ? entries : []) {
+    try {
+      if (!e || !e.id || typeof e.dataB64 !== "string") continue;
+      const bin = atob(String(e.dataB64).replace(/\s+/g, ""));
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      const mime = String(e.mime || "application/octet-stream");
+      const rec = {
+        id: String(e.id),
+        name: String(e.name || "file"),
+        mime,
+        size: e.size ?? u8.length,
+        createdAt: e.createdAt ?? Date.now(),
+        blob: new Blob([u8], { type: mime }),
+      };
+      const db = await mediaDbOpen();
+      if (db) {
+        await new Promise((resolve) => {
+          try {
+            const rq = db.transaction(MEDIA_STORE, "readwrite").objectStore(MEDIA_STORE).put(rec, rec.id);
+            rq.onsuccess = () => resolve(true);
+            rq.onerror = () => resolve(false);
+          } catch {
+            resolve(false);
+          }
+        });
+      } else {
+        if (!mediaMem) mediaMem = new Map();
+        mediaMem.set(rec.id, rec);
+      }
+    } catch {}
+  }
+  mediaUrlCache.clear();
+}
+
+const mediaUrlCache = new Map();
+async function mediaUrl(id) {
+  if (mediaUrlCache.has(id)) return mediaUrlCache.get(id);
+  const rec = await mediaGet(id);
+  if (!rec || !rec.blob) return null;
+  let url = "";
+  try {
+    url = URL.createObjectURL(rec.blob);
+  } catch {}
+  mediaUrlCache.set(id, url);
+  return url;
+}
+
+/* which bare links may embed themselves (whitelist - never arbitrary pages) */
+function mediaEmbedSrc(raw) {
+  try {
+    const u = new URL(String(raw).trim(), location.href);
+    if (!/^https?:$/.test(u.protocol)) return null;
+    const h = u.hostname.replace(/^www\./, "");
+    if (/(^|\.)youtube\.com$/.test(h)) {
+      const v = u.searchParams.get("v");
+      if (u.pathname === "/watch" && v)
+        return { kind: "iframe", src: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(v)}` };
+      if (/^\/shorts\/[^/]+/.test(u.pathname))
+        return { kind: "iframe", src: `https://www.youtube-nocookie.com/embed/${u.pathname.split("/")[2]}` };
+      if (/^\/embed\//.test(u.pathname))
+        return { kind: "iframe", src: `https://www.youtube-nocookie.com${u.pathname}` };
+      if (u.pathname === "/playlist" && u.searchParams.get("list"))
+        return { kind: "iframe", src: `https://www.youtube-nocookie.com/embed/videoseries?list=${encodeURIComponent(u.searchParams.get("list"))}` };
+      return null;
+    }
+    if (h === "youtu.be" && /^\/[A-Za-z0-9_-]+/.test(u.pathname))
+      return { kind: "iframe", src: `https://www.youtube-nocookie.com/embed${u.pathname}` };
+    if (/(^|\.)vimeo\.com$/.test(h) && /^\/\d+/.test(u.pathname))
+      return { kind: "iframe", src: `https://player.vimeo.com/video${u.pathname}` };
+    if (/(^|\.)soundcloud\.com$/.test(h))
+      return { kind: "iframe", src: `https://w.soundcloud.com/player/?url=${encodeURIComponent(u.href)}&auto_play=false&hide_related=true&show_comments=false&visual=true` };
+    if (/(^|\.)spotify\.com$/.test(h) && /\/(track|album|playlist|episode|show)\//.test(u.pathname))
+      return { kind: "iframe", src: `https://open.spotify.com/embed${u.pathname}` };
+    const p = u.pathname.toLowerCase();
+    if (/\.(png|jpe?g|gif|webp|svg|avif|bmp)$/.test(p)) return { kind: "img", src: u.href };
+    if (/\.(mp3|wav|ogg|m4a|flac|opus)$/.test(p)) return { kind: "audio", src: u.href };
+    if (/\.(mp4|webm|mov)$/.test(p)) return { kind: "video", src: u.href };
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function mediaTagHtml(rec, url) {
+  const m = String(rec.mime || "");
+  const name = escAttr(rec.name || "file");
+  if (m.startsWith("image/")) return `<img class="media-img" src="${escAttr(url)}" alt="${name}" />`;
+  if (m.startsWith("audio/")) return `<audio class="media-audio" controls src="${escAttr(url)}"></audio>`;
+  if (m.startsWith("video/")) return `<video class="media-video" controls src="${escAttr(url)}"></video>`;
+  if (m === "application/pdf") return `<iframe class="media-pdf" src="${escAttr(url)}" title="${name}"></iframe>`;
+  return `<a class="media-file" href="${escAttr(url)}" download="${name}">${esc(name)}</a>`;
+}
+
+/* fill every media placeholder under root (idempotent, safe to call often) */
+async function hydrateMedia(root) {
+  if (!root || !root.querySelectorAll) return;
+  for (const el of root.querySelectorAll("[data-media]:not([data-hydrated])")) {
+    el.dataset.hydrated = "1";
+    const rec = await mediaGet(el.dataset.media);
+    const url = rec ? await mediaUrl(el.dataset.media) : null;
+    if (!rec || !url) {
+      el.classList.add("media-missing");
+      el.textContent = "Media not found on this device";
+      continue;
+    }
+    el.innerHTML = mediaTagHtml(rec, url);
+  }
+  for (const el of root.querySelectorAll("[data-embed]:not([data-hydrated])")) {
+    el.dataset.hydrated = "1";
+    const src2 = el.dataset.embed || "";
+    if (el.dataset.kind === "audio") el.innerHTML = `<audio class="media-audio" controls src="${escAttr(src2)}"></audio>`;
+    else if (el.dataset.kind === "video") el.innerHTML = `<video class="media-video" controls src="${escAttr(src2)}"></video>`;
+    else
+      el.innerHTML = `<iframe class="media-embed" src="${escAttr(src2)}" allowfullscreen loading="lazy" referrerpolicy="no-referrer" title="Embedded content"></iframe>`;
+  }
+}
+
+/* media refs inside card text: ![name](media:ID) and standalone embed links */
+function sideMediaHtml(html) {
+  let out = String(html).replace(
+    /!\[([^\]]*)\]\(media:([A-Za-z0-9_-]+)\)/g,
+    (_m, name, id) => `<span class="card-media" data-media="${escAttr(id)}" data-name="${escAttr(name)}"></span>`
+  );
+  out = out.replace(/(^|<br>)\s*(https?:\/\/[^\s<]+?)\s*(?=<br>|$)/g, (m, pre, url) => {
+    const emb = mediaEmbedSrc(url);
+    if (!emb) return m;
+    if (emb.kind === "iframe") return `${pre}<span class="card-embed" data-embed="${escAttr(emb.src)}"></span>`;
+    if (emb.kind === "img") return `${pre}<img class="card-img" src="${escAttr(emb.src)}" alt="" />`;
+    if (emb.kind === "audio") return `${pre}<span class="card-embed" data-embed="${escAttr(emb.src)}" data-kind="audio"></span>`;
+    if (emb.kind === "video") return `${pre}<span class="card-embed" data-embed="${escAttr(emb.src)}" data-kind="video"></span>`;
+    return m;
+  });
+  return out;
+}
+
+window.__media = { put: mediaPut, get: mediaGet, all: mediaAll, restore: mediaRestore, hydrate: hydrateMedia, embed: mediaEmbedSrc };
+
 /* ---------- Backup & restore ---------- */
 
 const BACKUP_IDB_NAME = "flashy-backup";
@@ -6193,8 +6591,37 @@ function backupName() {
 
 /* One file with the whole application state: cards, folders, pages, exams,
    statistics, focus-timer history, settings and the current theme. */
-function backupData() {
-  return JSON.stringify(state, null, 2);
+/* read a Blob's bytes (FileReader fallback for engines without arrayBuffer) */
+async function blobToU8(blob) {
+  if (typeof blob.arrayBuffer === "function") return new Uint8Array(await blob.arrayBuffer());
+  return await new Promise((resolve, reject) => {
+    try {
+      const fr = new FileReader();
+      fr.onload = () => resolve(new Uint8Array(fr.result));
+      fr.onerror = () => reject(fr.error || new Error("read failed"));
+      fr.readAsArrayBuffer(blob);
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+async function backupData() {
+  const media = [];
+  try {
+    for (const m of await mediaAll()) {
+      if (!m || !m.blob) continue;
+      const buf = await blobToU8(m.blob);
+      let bin = "";
+      for (let i = 0; i < buf.length; i += 0x8000)
+        bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+      media.push({
+        id: m.id, name: m.name, mime: m.mime, size: m.size, createdAt: m.createdAt,
+        dataB64: btoa(bin),
+      });
+    }
+  } catch {}
+  return JSON.stringify({ ...state, media }, null, 2);
 }
 
 function idbOpen() {
@@ -6272,7 +6699,7 @@ async function writeBackupFile(handle, json) {
 }
 
 async function saveBackupToFolder() {
-  const json = backupData();
+  const json = await backupData();
   if (typeof window.showDirectoryPicker !== "function") {
     downloadBackup(json);
     return;
@@ -6348,7 +6775,7 @@ async function autoBackupRun() {
     if (!state.autoBackup || !state.autoBackup.enabled) return;
     autoBackupRestart(); // keep the loop alive even if the write fails below
     if (typeof window.showDirectoryPicker !== "function") return; // never auto-download
-    const json = backupData();
+    const json = await backupData();
     if (!backupDirHandle) backupDirHandle = await idbGet("dir");
     if (backupDirHandle) {
       const perm = await backupDirHandle.queryPermission({ mode: "readwrite" });
@@ -6398,7 +6825,9 @@ function restoreFromFile(text) {
   $("#btn-confirm", modalForm).onclick = () => applyBackup(obj);
 }
 
-function applyBackup(obj) {
+async function applyBackup(obj) {
+  const mediaEntries = obj.media;
+  delete obj.media;
   const s = { ...defaults(), ...obj };
   migrate(s);
   state = s;
@@ -6410,6 +6839,7 @@ function applyBackup(obj) {
   pomoResetCurrent();
   modal.close();
   render();
+  await mediaRestore(mediaEntries);
   toast("Backup restored");
 }
 
@@ -6653,7 +7083,7 @@ async function syncSafetyCode(key) {
   const n = ((h[0] << 24) | (h[1] << 16) | (h[2] << 8) | h[3]) >>> 0;
   const A = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
   let out = "";
-  for (let i = 0; i < 6; i++) out += A[(n >>> (i * 5)) % 32];
+  for (let i = 0; i < 6; i++) out += A[(n >>> (i * 5)) % A.length];
   return `${out.slice(0, 3)}-${out.slice(3)}`;
 }
 

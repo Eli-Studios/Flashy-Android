@@ -962,10 +962,48 @@ function filterMatchSet(q) {
   return keep;
 }
 
-/* search boxes remember what you typed across re-renders */
-let libQuery = "";
-let homeQuery = "";
+/* search boxes remember what you typed across re-renders AND reloads, so a
+   search started in the library is still there when you come back */
+let libQuery = store.getItem("remflash.q.lib") || "";
+let homeQuery = store.getItem("remflash.q.home") || "";
+let statsQuery = store.getItem("remflash.q.stats") || "";
 let examPickQuery = "";
+
+const SEARCH_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>`;
+
+/* every search field lives behind a magnifying glass: the field opens on
+   click (and stays open while it holds a query) to keep the headers clean */
+function searchBoxHtml(boxId, inputId, placeholder, value) {
+  const open = String(value || "").trim() ? " open" : "";
+  return `<div class="search-box${open}" id="${boxId}">
+    <button type="button" class="search-toggle" aria-label="Search" title="Search">${SEARCH_SVG}</button>
+    <input class="search-input" id="${inputId}" type="search" placeholder="${placeholder}" autocomplete="off" value="${esc(value)}" />
+  </div>`;
+}
+
+document.addEventListener("click", (e) => {
+  const t = e.target.closest?.(".search-toggle");
+  if (!t) return;
+  const box = t.closest(".search-box");
+  if (!box) return;
+  box.classList.add("open");
+  const inp = box.querySelector(".search-input");
+  if (inp) inp.focus();
+});
+document.addEventListener("focusin", (e) => {
+  const box = e.target.closest?.(".search-box");
+  if (box) box.classList.add("open");
+});
+document.addEventListener("focusout", (e) => {
+  const box = e.target.closest?.(".search-box");
+  if (!box) return;
+  setTimeout(() => {
+    const inp = box.querySelector(".search-input");
+    if (!inp || !inp.isConnected) return;
+    if (box.contains(document.activeElement)) return;
+    if (!String(inp.value || "").trim()) box.classList.remove("open");
+  }, 140);
+});
 
 function renderSidebar() {
   buildTree($("#node-list"), { dnd: true });
@@ -1073,7 +1111,7 @@ function renderHome(main) {
       }
 
       <div class="row-header"><h2>Library</h2></div>
-      <input class="search-input" id="home-search" type="search" placeholder="Search your library\u2026" autocomplete="off" value="${esc(homeQuery)}" />
+      ${searchBoxHtml("sb-home", "home-search", "Search your library\u2026", homeQuery)}
       <div class="deck-grid" id="node-grid"></div>
     </div>`;
 
@@ -1149,6 +1187,7 @@ function renderHome(main) {
   fillGrid(homeQuery);
   $("#home-search", main).oninput = (e) => {
     homeQuery = e.target.value;
+    store.setItem("remflash.q.home", homeQuery);
     fillGrid(homeQuery);
   };
 
@@ -1190,7 +1229,7 @@ function renderLibrary(main) {
         edge (or another page) to reorder, or onto the empty space below to move
         back to the top level.
       </p>
-      <input class="search-input" id="lib-search" type="search" placeholder="Search folders and pages\u2026" autocomplete="off" value="${esc(libQuery)}" />
+      ${searchBoxHtml("sb-lib", "lib-search", "Search folders and pages\u2026", libQuery)}
       <div class="lib-tree" id="lib-tree"></div>
     </div>`;
 
@@ -1212,6 +1251,7 @@ function renderLibrary(main) {
   redrawTree();
   search.oninput = () => {
     libQuery = search.value;
+    store.setItem("remflash.q.lib", libQuery);
     redrawTree();
   };
   $("#btn-lib-expand", main).onclick = () => setAllFolders(false);
@@ -1565,10 +1605,22 @@ function docExtractCards(text) {
     if (!lm) continue;
     const front = stripInlineMd(lm[1]).trim();
     let back = stripInlineMd(lm[3]).trim();
+    /* an indented line only extends the answer when it is a list item or
+       plain text - an indented line that is itself a card (nested under
+       this one) or opens a fence ends the answer instead, so sub-cards
+       keep existing when the page is re-synced */
+    const isContItem = (L) => /^\s*(?:[-*]|\d+[.)])\s+/.test(L);
+    const isNestedCard = (L) => {
+      const s = stripImportHints(L.replace(/^\s*(?:[-*]|\d+[.)])\s+/, "")).trim();
+      if (!s) return false;
+      if (clozeParts(s).length) return true;
+      return /^(.{2,}?)\s*(>>|==|::)\s*(.*)$/.test(s);
+    };
     const collectItems = () => {
       const items = [];
       let j = i + 1;
       while (j < lines.length && !/^\s*$/.test(lines[j]) && /^\s+/.test(lines[j])) {
+        if (!isContItem(lines[j]) && (isNestedCard(lines[j]) || /^\s*```/.test(lines[j]))) break;
         items.push(
           stripImportHints(lines[j].replace(/^\s*(?:[-*]|\d+[.)])\s+/, "")).trim()
         );
@@ -2705,13 +2757,22 @@ function renderPage(main, page) {
        undo, which would desynchronize the block model */
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "z") {
       e.preventDefault();
+      e.stopPropagation(); /* the document-level fallback must not undo twice */
       if (e.shiftKey) redoDoc();
       else undoDoc();
       return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "y") {
       e.preventDefault();
+      e.stopPropagation();
       redoDoc();
+      return;
+    }
+
+    if ((e.key === "Delete" || e.key === "Backspace") && selMedia && surface.contains(selMedia)) {
+      e.preventDefault();
+      e.stopPropagation();
+      deleteMediaEl(selMedia);
       return;
     }
 
@@ -2809,6 +2870,12 @@ function renderPage(main, page) {
       applySlash(slashItem.dataset.slash);
       return;
     }
+    const med = e.target.closest?.(".doc-media, .doc-embed, .doc-img");
+    if (med) {
+      selectMediaEl(med);
+      return;
+    }
+    clearMediaSel();
     const check = e.target.closest?.(".doc-check");
     if (check) {
       const wrap = check.closest(".doc-block");
@@ -2917,6 +2984,110 @@ function renderPage(main, page) {
       renderBlocks({ line: lines.length - 1, pos: "start" });
       queueSave();
     }
+  });
+
+  /* ---------- media selection, resizing & deleting ----------
+     Click a picture, video, embed or file to select it: a corner handle
+     appears for resizing (persisted as a percentage), Delete/Entf removes
+     the selection, and right-click offers Delete. */
+
+  let selMedia = null;
+  let resizeState = null;
+
+  function clearMediaSel() {
+    if (selMedia) selMedia.classList.remove("media-selected");
+    selMedia = null;
+  }
+
+  function selectMediaEl(el) {
+    if (selMedia === el) return;
+    clearMediaSel();
+    selMedia = el;
+    el.classList.add("media-selected");
+    if (!el.querySelector(".media-resize-handle")) {
+      const h = document.createElement("span");
+      h.className = "media-resize-handle";
+      h.title = "Drag to resize";
+      el.appendChild(h);
+    }
+  }
+
+  function deleteMediaEl(el) {
+    const wrap = el.closest(".doc-block");
+    el.remove();
+    clearMediaSel();
+    if (!wrap || wrap.dataset.kind !== "md") {
+      renderBlocks();
+      queueSave();
+      return;
+    }
+    const txt = wrap.querySelector(".doc-block-text");
+    const start = +wrap.dataset.start;
+    const rest = domToMd(txt).trim();
+    if (!rest) {
+      lines.splice(start, 1);
+      if (!lines.length) lines = [""];
+      renderBlocks(start > 0 ? { line: start - 1, pos: "end" } : undefined);
+    } else {
+      lines[start] = prefixOf(wrap) + rest;
+      renderBlocks({ line: start, pos: "end" });
+    }
+    queueSave();
+  }
+
+  function deleteBlockEl(wrap) {
+    const start = +wrap.dataset.start;
+    const end = +wrap.dataset.end;
+    clearMediaSel();
+    lines.splice(start, Math.max(1, end - start));
+    if (!lines.length) lines = [""];
+    renderBlocks({ line: Math.max(0, Math.min(start, lines.length - 1)), pos: "end" });
+    queueSave();
+  }
+
+  window.__docEditorDelete = () => {
+    if (selMedia && surface.contains(selMedia)) {
+      deleteMediaEl(selMedia);
+      return true;
+    }
+    return false;
+  };
+
+  surface.addEventListener("pointerdown", (e) => {
+    const h = e.target.closest?.(".media-resize-handle");
+    if (!h) return;
+    const el = h.closest(".doc-media, .doc-embed, .card-media, .card-embed") || h.parentElement;
+    const pw = el.parentElement ? el.parentElement.getBoundingClientRect().width : 0;
+    if (!pw) return;
+    e.preventDefault();
+    e.stopPropagation();
+    resizeState = { el, x0: e.clientX, w0: el.getBoundingClientRect().width, pw };
+  });
+  document.addEventListener("pointermove", (e) => {
+    if (!resizeState) return;
+    const { el, x0, w0, pw } = resizeState;
+    const w = Math.max(60, Math.min(w0 + (e.clientX - x0), pw));
+    el.style.width = `${Math.round((w / pw) * 1000) / 10}%`;
+  });
+  document.addEventListener("pointerup", () => {
+    if (!resizeState) return;
+    const el = resizeState.el;
+    resizeState = null;
+    mediaSaveW(el);
+    queueSave();
+  });
+
+  surface.addEventListener("contextmenu", (e) => {
+    if (e.target.closest?.(".doc-gutter")) return;
+    const med = e.target.closest?.(".doc-media, .doc-embed, .doc-img");
+    const block = e.target.closest?.(".doc-block");
+    if (!med && !block) return;
+    e.preventDefault();
+    if (med) selectMediaEl(med);
+    const items = [];
+    if (med) items.push({ label: "Delete media", run: () => deleteMediaEl(med) });
+    if (block) items.push({ label: "Delete block", run: () => deleteBlockEl(block) });
+    docCtxShow(e.clientX, e.clientY, items);
   });
 
   /* the formatting toolbar stays out of the way until text is selected */
@@ -3111,7 +3282,7 @@ function renderPage(main, page) {
   };
 }
 
-window.__doc = { docExtractCards, syncPageCards, renderDoc, docIsCardLine, backItems, stripItemPrefix, save, cardsToText, cardToLines, slashItems: DOC_SLASH_ITEMS };
+window.__doc = { docExtractCards, syncPageCards, renderDoc, docIsCardLine, backItems, stripItemPrefix, save, cardsToText, cardToLines, slashItems: DOC_SLASH_ITEMS, cardContextQuestions };
 
 /* ---------- Review ---------- */
 
@@ -3223,6 +3394,18 @@ function renderReview(main) {
         <span>${session.done} / ${session.total}</span>
       </div>
 
+      ${
+        session.flipped
+          ? ""
+          : (() => {
+              const qs = cardContextQuestions(card);
+              return qs.length
+                ? `<div class="card-context" title="This card sits under these questions on its page">${qs
+                    .map((q) => `<span class="ctx-q">${esc(q)}</span>`)
+                    .join('<span class="ctx-sep">\u203a</span>')}</div>`
+                : "";
+            })()
+      }
       <div class="flashcard" id="flashcard" role="button" aria-label="Flip card" tabindex="0">
         ${session.flipped ? '<span class="side-label">Answer</span>' : ""}
         <div class="content">${
@@ -3597,7 +3780,7 @@ function renderExam(main, examId) {
         <div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div>
       </div>
 
-      <input class="search-input" id="exam-pick-search" type="search" placeholder="Search pages and cards\u2026" autocomplete="off" value="${esc(examPickQuery)}" />
+      ${searchBoxHtml("sb-exam", "exam-pick-search", "Search pages and cards\u2026", examPickQuery)}
       <div class="row-header"><h2>Pages</h2></div>
       <div class="assign-list" id="page-assign">
         ${
@@ -3828,6 +4011,58 @@ function deleteExamDialog(exam) {
 
 function getCardPage(card) {
   return state.nodes.find((n) => n.id === card.nodeId);
+}
+
+/* the questions a card sits under in its page: sub-cards that are indented
+   below other cards show those higher-level questions as context while
+   studying, so an answer never appears out of thin air */
+function cardContextQuestions(card) {
+  const page = getCardPage(card);
+  if (!page || !page.content) return [];
+  const lines = String(page.content).split("\n");
+  const indentOf = (s) => (s.match(/^\s*/) || [""])[0].length;
+  const frontOf = (L) => {
+    if (/^\s*(```|<)/.test(L)) return null;
+    let T = L.replace(/^\s*(?:[-*]|\d+[.)])\s+/, "").trim();
+    T = stripImportHints(T).trim();
+    if (!T) return null;
+    if (clozeParts(T).length) return stripInlineMd(T).trim();
+    if (/^#{1,3}\s|^>\s?/.test(T)) return null;
+    const lm = T.match(/^(.{2,}?)\s*(>>|==|::)\s*(.*)$/);
+    if (!lm) return null;
+    return stripInlineMd(lm[1]).trim();
+  };
+  /* find the line this card was written on */
+  let idx = -1;
+  let inFence = false;
+  const want = String(card.front || "").trim();
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*```/.test(lines[i])) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const f = frontOf(lines[i]);
+    if (f !== null && f === want) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx <= 0) return [];
+  /* walk up to the nearest less-indented card lines */
+  const out = [];
+  let cur = indentOf(lines[idx]);
+  for (let j = idx - 1; j >= 0 && out.length < 3; j--) {
+    if (/^\s*$/.test(lines[j]) || /^\s*```/.test(lines[j])) continue;
+    const ind = indentOf(lines[j]);
+    if (ind >= cur) continue;
+    const f = frontOf(lines[j]);
+    if (f) {
+      out.unshift(f);
+      cur = ind;
+    }
+  }
+  return out;
 }
 
 function answerHtml(card) {
@@ -4142,9 +4377,61 @@ function renderStats(main) {
         }
         <p class="hint">Short, focused rounds with real breaks give your memory time to consolidate \u2014 the timer is built around that idea and counts the cards you finish per round.</p>
       </div>
+
+      <div class="row-header"><h2>Cards</h2></div>
+      ${searchBoxHtml("sb-stats", "stats-search", "Search cards\u2026", statsQuery)}
+      <div class="stat-card" id="stats-cards"></div>
     </div>`;
 
   bindBack(main);
+
+  /* searchable per-card breakdown; the query persists like the other searches */
+  const drawCards = () => {
+    const host = $("#stats-cards", main);
+    if (!host) return;
+    const q = statsQuery.trim().toLowerCase();
+    const pages = new Map(state.nodes.map((n) => [n.id, n.name]));
+    const stageName = { new: "New", short: "Short-term", long: "Long-term" };
+    const matched = state.cards
+      .map((c) => ({ c, page: pages.get(c.nodeId) || "" }))
+      .filter(
+        ({ c, page }) =>
+          !q ||
+          String(c.front).toLowerCase().includes(q) ||
+          String(c.back).toLowerCase().includes(q) ||
+          page.toLowerCase().includes(q)
+      );
+    host.innerHTML = !state.cards.length
+      ? `<div class="empty">No cards yet.</div>`
+      : !matched.length
+        ? `<div class="empty">Nothing matches \u201c${esc(statsQuery.trim())}\u201d.</div>`
+        : matched
+            .slice(0, 200)
+            .map(
+              ({ c, page }) => `
+      <div class="stats-card-row">
+        <div class="sc-main">
+          <span class="sc-front">${esc(String(c.front).split("\n")[0])}</span>
+          <span class="sc-page">${esc(page)}</span>
+        </div>
+        <div class="sc-side">
+          <span class="sc-stage stage-${memoryStage(c)}">${stageName[memoryStage(c)]}</span>
+          <span class="sc-str">${cardStrength(c)}%</span>
+        </div>
+      </div>`
+            )
+            .join("") +
+            (matched.length > 200
+              ? `<p class="hint">Showing 200 of ${matched.length} matches \u2014 refine the search to narrow it down.</p>`
+              : "");
+  };
+  drawCards();
+  $("#stats-search", main).oninput = (e) => {
+    statsQuery = e.target.value;
+    store.setItem("remflash.q.stats", statsQuery);
+    $("#sb-stats", main).classList.add("open");
+    drawCards();
+  };
 }
 
 function editCardDialog(card) {
@@ -4280,6 +4567,32 @@ document.addEventListener("keydown", (e) => {
   /* ignore leftover focus inside an already-closed dialog */
   const tag = ae && modal.contains(ae) ? null : ae?.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+  /* editor undo/redo works no matter where the caret rests inside a page
+     (even after clicking a picture) - but never hijacks Strg+Z while the
+     user is typing in a field, a dialog or another view like Statistics */
+  if (ae && ae.isContentEditable) return; /* the editor surface handles its own keys */
+  if (document.getElementById("doc-editor") && window.__doc && window.__doc.editor) {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      if (e.shiftKey) window.__doc.editor.redo();
+      else window.__doc.editor.undo();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "y") {
+      e.preventDefault();
+      window.__doc.editor.redo();
+      return;
+    }
+    if (
+      (e.key === "Delete" || e.key === "Backspace") &&
+      typeof window.__docEditorDelete === "function" &&
+      window.__docEditorDelete()
+    ) {
+      e.preventDefault();
+      return;
+    }
+  }
 
   if (view.name === "review" && session) {
     /* a borderline smart-check verdict is on screen: Enter accepts it as
@@ -6484,6 +6797,73 @@ async function mediaUrl(id) {
   return url;
 }
 
+/* saved media widths: resizing an image/video/embed in the editor stores a
+   percentage of the container (keyed by media id, embed src or image src), so
+   the size survives saves, re-renders and study sessions */
+let MEDIA_W = {};
+try { MEDIA_W = JSON.parse(store.getItem("remflash.mediaW") || "{}") || {}; } catch { MEDIA_W = {}; }
+
+function mediaWKey(el) {
+  if (!el || !el.dataset) return null;
+  if (el.dataset.media) return "m:" + el.dataset.media;
+  if (el.dataset.embed) return "e:" + el.dataset.embed;
+  if (el.tagName === "IMG") return "i:" + (el.getAttribute("src") || "");
+  return null;
+}
+
+function mediaApplyW(el) {
+  const k = mediaWKey(el);
+  if (!k) return;
+  const w = MEDIA_W[k];
+  if (w) el.style.width = `${w}%`;
+}
+
+function mediaSaveW(el) {
+  const k = mediaWKey(el);
+  if (!k) return;
+  const parent = el.parentElement;
+  const ew = el.getBoundingClientRect().width;
+  const pw = parent ? parent.getBoundingClientRect().width : 0;
+  const w = pw > 0 ? (ew / pw) * 100 : 0;
+  if (w > 99.5 || w <= 0) delete MEDIA_W[k];
+  else MEDIA_W[k] = Math.round(w * 10) / 10;
+  try { store.setItem("remflash.mediaW", JSON.stringify(MEDIA_W)); } catch {}
+}
+
+/* right-click menu inside the page editor (Delete media / Delete block) */
+function docCtxShow(x, y, items) {
+  let m = document.getElementById("doc-ctx");
+  if (!m) {
+    m = document.createElement("div");
+    m.id = "doc-ctx";
+    m.className = "doc-ctx-menu";
+    document.body.appendChild(m);
+    document.addEventListener(
+      "click",
+      (ev) => {
+        if (!m.contains(ev.target)) m.hidden = true;
+      },
+      true
+    );
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") m.hidden = true;
+    });
+  }
+  m.innerHTML = items
+    .map((it, i) => `<button type="button" data-i="${i}">${esc(it.label)}</button>`)
+    .join("");
+  m.hidden = false;
+  m.style.left = `${Math.max(4, Math.min(x, window.innerWidth - 170))}px`;
+  m.style.top = `${Math.max(4, Math.min(y, window.innerHeight - 44 * items.length - 8))}px`;
+  m.querySelectorAll("button").forEach((b) => {
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      m.hidden = true;
+      items[+b.dataset.i].run();
+    };
+  });
+}
+
 /* which bare links may embed themselves (whitelist - never arbitrary pages) */
 function mediaEmbedSrc(raw) {
   try {
@@ -6543,6 +6923,7 @@ async function hydrateMedia(root) {
       continue;
     }
     el.innerHTML = mediaTagHtml(rec, url);
+    mediaApplyW(el);
   }
   for (const el of root.querySelectorAll("[data-embed]:not([data-hydrated])")) {
     el.dataset.hydrated = "1";
@@ -6551,6 +6932,12 @@ async function hydrateMedia(root) {
     else if (el.dataset.kind === "video") el.innerHTML = `<video class="media-video" controls src="${escAttr(src2)}"></video>`;
     else
       el.innerHTML = `<iframe class="media-embed" src="${escAttr(src2)}" allowfullscreen loading="lazy" referrerpolicy="no-referrer" title="Embedded content"></iframe>`;
+    mediaApplyW(el);
+  }
+  /* bare-link images resized by the user carry their width too */
+  for (const el of root.querySelectorAll("img.doc-img:not([data-wapp])")) {
+    el.dataset.wapp = "1";
+    mediaApplyW(el);
   }
 }
 
@@ -6572,7 +6959,7 @@ function sideMediaHtml(html) {
   return out;
 }
 
-window.__media = { put: mediaPut, get: mediaGet, all: mediaAll, restore: mediaRestore, hydrate: hydrateMedia, embed: mediaEmbedSrc };
+window.__media = { put: mediaPut, get: mediaGet, all: mediaAll, restore: mediaRestore, hydrate: hydrateMedia, embed: mediaEmbedSrc, applyW: mediaApplyW };
 
 /* ---------- Backup & restore ---------- */
 

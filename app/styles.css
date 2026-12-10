@@ -2501,10 +2501,10 @@ details#sync-advanced[open] summary {
 }
 .media-resize-handle {
   position: absolute;
-  right: -6px;
-  bottom: -6px;
-  width: 14px;
-  height: 14px;
+  right: -7px;
+  bottom: -7px;
+  width: 19px;
+  height: 19px;
   border-radius: 50%;
   background: var(--accent, #0091ff);
   border: 2px solid var(--surface);
@@ -2512,17 +2512,40 @@ details#sync-advanced[open] summary {
   z-index: 5;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
-/* iframe embeds swallow every click, so their handle ships with the element
-   and only appears on hover or once selected (pressing it selects too) */
+/* a generous invisible hotspot around the handle: grabbing it never needs
+   pixel-perfect aim, and near the corner the pointer is caught too */
+.media-resize-handle::after {
+  content: "";
+  position: absolute;
+  inset: -9px;
+  border-radius: 50%;
+}
+/* iframe embeds swallow every click, so their handle ships with the element:
+   it sits invisible in the corner, appears when the embed or its surroundings
+   are hovered, and stays visible once selected (pressing it selects too) */
+.doc-embed:not([data-kind]),
+.card-embed:not([data-kind]) {
+  overflow: visible;
+}
+.doc-embed:not([data-kind]) iframe,
+.card-embed:not([data-kind]) iframe {
+  border-radius: inherit;
+}
 .doc-embed > .media-resize-handle,
 .card-embed > .media-resize-handle {
-  display: none;
+  right: 5px;
+  bottom: 5px;
+  display: block;
+  opacity: 0;
+  transition: opacity 0.12s ease;
 }
 .doc-embed:hover > .media-resize-handle,
+.doc-embed > .media-resize-handle:hover,
 .doc-embed.media-selected > .media-resize-handle,
 .card-embed:hover > .media-resize-handle,
+.card-embed > .media-resize-handle:hover,
 .card-embed.media-selected > .media-resize-handle {
-  display: block;
+  opacity: 1;
 }
 .doc-ctx-menu {
   position: fixed;

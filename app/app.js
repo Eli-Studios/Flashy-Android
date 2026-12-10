@@ -1191,7 +1191,10 @@ function renderHome(main) {
     fillGrid(homeQuery);
   };
 
-  $("#btn-study-all", main).onclick = () => startSession(null, allStudied);
+  $("#btn-study-all", main).onclick = () => {
+    const cs = state.cards;
+    startSession(null, cs.length > 0 && !cs.some((c) => isDue(c) || isNew(c)));
+  };
 }
 
 function greeting() {
@@ -1343,7 +1346,7 @@ function renderFolder(main, folder) {
         <div class="actions">
           <button class="btn btn-primary" id="btn-study" ${
             cards.length ? "" : "disabled"
-          }>${allStudied ? `${icoRedo()} Study again` : `${icoPlay()} Study`}</button>
+          }>${allStudied ? `${icoRedo()} Study again (${cards.length})` : `${icoPlay()} Study (${n})`}</button>
           <button class="btn btn-ghost" id="btn-folder-expand" title="Expand all folders">Expand all</button>
           <button class="btn btn-ghost" id="btn-folder-collapse" title="Collapse all folders">Collapse all</button>
           <button class="btn btn-ghost" id="btn-add-page">${pageIconHtml()} Page</button>
@@ -1368,7 +1371,10 @@ function renderFolder(main, folder) {
 
   $("#btn-folder-expand", main).onclick = () => setAllFolders(false);
   $("#btn-folder-collapse", main).onclick = () => setAllFolders(true);
-  $("#btn-study", main).onclick = () => startSession(folder.id, allStudied);
+  $("#btn-study", main).onclick = () => {
+    const cs = subtreeCards(folder.id);
+    startSession(folder.id, cs.length > 0 && !cs.some((c) => isDue(c) || isNew(c)));
+  };
   $("#btn-add-page", main).onclick = () => newNodeDialog("page", folder.id);
   $("#btn-add-folder", main).onclick = () => newNodeDialog("folder", folder.id);
   $("#btn-rename", main).onclick = () => renameNodeDialog(folder);
@@ -1938,7 +1944,7 @@ function renderPage(main, page) {
   }</p>
         </div>
         <div class="actions">
-          <button class="btn btn-primary" id="btn-study" ${cards.length ? "" : "disabled"}>${allStudied ? `${icoRedo()} Study again` : `${icoPlay()} Study`}</button>
+          <button class="btn btn-primary" id="btn-study" ${cards.length ? "" : "disabled"}>${allStudied ? `${icoRedo()} Study again (${cards.length})` : `${icoPlay()} Study (${n})`}</button>
           <button class="btn btn-ghost ${page.typeAnswer ? "toggled" : ""}" id="btn-type"
                   title="Type-answer mode for this page: Default (follow global) \u2192 On \u2192 Off">
             \u2328 Type answers: ${
@@ -3233,14 +3239,20 @@ function renderPage(main, page) {
     }
     const bs = $("#btn-study", main);
     bs.disabled = !cs.length;
-    bs.innerHTML = as ? `${icoRedo()} Study again` : `${icoPlay()} Study`;
+    bs.innerHTML = as ? `${icoRedo()} Study again (${cs.length})` : `${icoPlay()} Study (${nn})`;
     refreshCardsView();
   };
   refreshCards();
 
   bindBack(main);
   bindCrumbs(main);
-  $("#btn-study", main).onclick = () => startSession(page.id, allStudied);
+  /* the cram decision belongs to click time: the render-time flag goes stale
+     the moment cards are studied, added or synced - a stale "all studied"
+     made the next click dump every card back into one session */
+  $("#btn-study", main).onclick = () => {
+    const cs = nodeCards(page.id);
+    startSession(page.id, cs.length > 0 && !cs.some((c) => isDue(c) || isNew(c)));
+  };
   $("#btn-type", main).onclick = () => {
     page.typeAnswer =
       page.typeAnswer === undefined ? true : page.typeAnswer === true ? false : undefined;
@@ -3645,9 +3657,7 @@ function smartTokensRaw(text) {
 }
 
 /* verdict: "ok" (accepted), "close" (borderline \u2014 the user decides) or "bad" */
-function answerVerdict(expected, typed) {
-  const a = normAnswer(expected || "");
-  const b = normAnswer(typed || "");
+function verdictAgainst(a, b) {
   if (!b) return "bad";
   if (a === b) return "ok";
   const fold = (t) => t.replace(/^(the|a|an|der|die|das|ein|eine|einen|einem|einer) /, "");
@@ -3661,12 +3671,76 @@ function answerVerdict(expected, typed) {
   const ta = smartTokens(a);
   const tb = smartTokens(b);
   if (ta.length && tb.length) {
-    const inter = ta.filter((x) => tb.includes(x)).length;
-    const dice = (2 * inter) / (ta.length + tb.length);
-    if (dice >= 0.99 && inter > 0) return "ok";
-    if (dice >= 0.6 && inter > 0) return "close";
+    /* token-level fuzzy matching: one typo inside a word of a long answer
+       no longer sinks the whole verdict */
+    const sim = (x, y) => 1 - levenshtein(x, y) / Math.max(x.length, y.length, 1);
+    const hit = (t) => ta.some((x) => x === t || (t.length >= 4 && x.length >= 4 && sim(x, t) >= 0.8));
+    const matched = tb.filter(hit);
+    const covered = ta.filter((x) => tb.some((t) => t === x || (t.length >= 4 && x.length >= 4 && sim(x, t) >= 0.8)));
+    const coverage = covered.length / ta.length; /* expected content found */
+    const extras = tb.length - matched.length; /* extra content typed */
+    const dice = (2 * matched.length) / (ta.length + tb.length);
+    if (coverage >= 0.99 && extras <= 1) return "ok";
+    if (dice >= 0.99) return "ok";
+    if (coverage >= 0.99) return "close";
+    if (dice >= 0.6 || coverage >= 0.7) return "close";
   }
+  /* the typed answer may simply embed the expected one (or most of it) */
+  if (a.length >= 4 && b.includes(a)) return "ok";
+  if (b.length >= 4 && a.includes(b) && b.length >= a.length * 0.6) return "close";
   return "bad";
+}
+
+/* what the back of a card actually means: the raw text becomes a small set
+   of acceptable answers.  Every line of a multiline back is an answer of its
+   own, "Paris (France)" also accepts "Paris", "input/output" accepts either
+   word, and import hints plus list prefixes disappear. */
+function answerVariantsOf(back) {
+  const out = [];
+  const push = (s) => {
+    const t = String(s ?? "").replace(/\s+/g, " ").trim();
+    if (t && !out.some((x) => x.toLowerCase() === t.toLowerCase())) out.push(t);
+  };
+  const items = backItems({ back });
+  const multi = items.length > 1;
+  push(String(back ?? ""));
+  for (const it of items) {
+    const base = stripImportHints(stripItemPrefix(it)).trim();
+    push(base);
+    const pm = base.match(/^(.*?)\s*\(([^)]+)\)\s*(.*)$/);
+    if (pm) {
+      push([pm[1], pm[3]].join(" "));
+      push(`${pm[1]} ${pm[2]} ${pm[3]}`);
+    }
+    if (!multi) {
+      const slash = base.split("/");
+      if (slash.length === 2 && slash.every((x) => stripInlineMd(x).trim().length > 1)) {
+        push(stripInlineMd(slash[0]));
+        push(stripInlineMd(slash[1]));
+      }
+    }
+  }
+  if (!out.length) push(stripItemPrefix(String(back ?? "")));
+  return out;
+}
+
+function answerVerdict(expected, typed) {
+  const a0 = normAnswer(expected || "");
+  const b = normAnswer(typed || "");
+  if (!b) return "bad";
+  if (a0 === b) return "ok";
+  /* judge against the back as written first, then against everything the
+     back also means (parentheses, alternatives, multiline answers) */
+  let best = verdictAgainst(a0, b);
+  if (best === "ok") return "ok";
+  for (const v of answerVariantsOf(expected)) {
+    const a = normAnswer(v);
+    if (!a || a === a0) continue;
+    const r = verdictAgainst(a, b);
+    if (r === "ok") return "ok";
+    if (r === "close") best = "close";
+  }
+  return best;
 }
 
 const smartCheckOn = () => state.answerCheck === "smart";
@@ -3680,7 +3754,7 @@ function verdictPending() {
 }
 
 /* exposed for the test suite and for power users in the console */
-window.__check = { answerVerdict, verdictFor, levenshtein, smartTokens };
+window.__check = { answerVerdict, verdictAgainst, answerVariantsOf, verdictFor, levenshtein, smartTokens };
 
 function resolveTypedClose(ok, idx) {
   if (!verdictPending()) return;

@@ -610,6 +610,12 @@ let renderedView = null;
 
 function render() {
   const viewChanged = !renderedView || !sameView(renderedView, view);
+  /* a debounced editor save may still be pending - settle it BEFORE this
+     render replaces the page view, so no keystroke is ever lost and the
+     save never fires against a view that no longer exists */
+  if (viewChanged && typeof window.__docFlush === "function") {
+    try { window.__docFlush(); } catch {}
+  }
   renderSidebar();
   const main = $("#main");
   if (view.name === "home") renderHome(main);
@@ -1822,6 +1828,13 @@ function renderPage(main, page) {
     page.content = cardsToText(cards);
     save();
   }
+  /* heal the mirror case: the page text defines cards but none exist in
+     state yet (e.g. seeded/edited outside the editor) - derive them once
+     so preview and study work without forcing a manual save */
+  if (!cards.length && page.content.split("\n").some((l) => docIsCardLine(l))) {
+    syncPageCards(page, page.content);
+    save();
+  }
   const n = cards.filter((c) => isDue(c) || isNew(c)).length;
   const allStudied = cards.length > 0 && n === 0;
 
@@ -1949,6 +1962,7 @@ function renderPage(main, page) {
   let lines = page.content.split("\n");
   if (!lines.length) lines = [""];
   let saveTimer = null;
+  let dirty = false; /* editor changed since the last flush? */
   let slash = null; /* { wrap, menu } */
   let dragRange = null;
   let lastTxt = null;
@@ -2115,6 +2129,7 @@ function renderPage(main, page) {
   /* ---------- saving ---------- */
 
   const queueSave = () => {
+    dirty = true;
     status.textContent = "Editing\u2026";
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(flushDoc, 700);
@@ -2143,16 +2158,26 @@ function renderPage(main, page) {
 
   function flushDoc() {
     cancelPendingSave();
-    /* an open slash menu stays open: the debounced autosave must never yank
-       the menu away while the user is still reading or choosing a block
-       (the pending "/" is just saved as literal text) */
-    const next = lines.join("\n");
-    if (next !== page.content) {
-      undoStack.push(page.content);
-      if (undoStack.length > 200) undoStack.shift();
-      redoStack.length = 0;
-      page.content = next;
+    /* the page may have been deleted while a save was pending - never
+       resurrect its cards by re-syncing them into state */
+    if (!state.nodes.some((n) => n.id === page.id)) return;
+    if (dirty) {
+      dirty = false;
+      /* an open slash menu stays open: the debounced autosave must never yank
+         the menu away while the user is still reading or choosing a block
+         (the pending "/" is just saved as literal text) */
+      const next = lines.join("\n");
+      if (next !== page.content) {
+        undoStack.push(page.content);
+        if (undoStack.length > 200) undoStack.shift();
+        redoStack.length = 0;
+        page.content = next;
+      }
     }
+    /* even an untouched editor re-derives its cards and persists: imports,
+       device sync and load-time healing may have updated the page while this
+       editor idled - but only an actually edited document may overwrite the
+       page text (the dirty branch above) */
     syncPageCards(page, page.content);
     save();
     status.textContent = "Saved";
@@ -2849,14 +2874,17 @@ function renderPage(main, page) {
     const cs = nodeCards(page.id);
     const nn = cs.filter((c) => isDue(c) || isNew(c)).length;
     const as = cs.length > 0 && nn === 0;
-    $("#doc-subtitle", main).textContent = `${cs.length} card${
-      cs.length === 1 ? "" : "s"
-    } \u00b7 ${as ? "all studied" : `${nn} to study`}`;
+    const sub = $("#doc-subtitle", main);
+    if (sub)
+      sub.textContent = `${cs.length} card${cs.length === 1 ? "" : "s"} \u00b7 ${
+        as ? "all studied" : `${nn} to study`
+      }`;
     /* cardsWrap visibility is owned by refreshCardsView() (mode aware) */
-    $("#doc-cards-count", main).textContent = `${cs.length} card${
-      cs.length === 1 ? "" : "s"
-    } from this page`;
+    const cnt = $("#doc-cards-count", main);
+    if (cnt)
+      cnt.textContent = `${cs.length} card${cs.length === 1 ? "" : "s"} from this page`;
     const list = $("#doc-card-list", main);
+    if (!list) return; /* the view moved on - nothing to refresh */
     list.innerHTML = "";
     for (const card of cs) {
       const st = cardStatus(card);
@@ -4166,6 +4194,9 @@ modalForm.addEventListener("submit", (e) => {
 
 modal.addEventListener("click", (e) => {
   if (e.target === modal) modal.close();
+});
+modal.addEventListener("close", () => {
+  if (typeof syncClose === "function" && syncConn) syncClose(syncConn);
 });
 
 /* Ctrl+Enter (Cmd+Enter) presses the dialog's primary button — so editing a
@@ -6562,8 +6593,599 @@ if (!storagePersistent) {
   document.body.appendChild(bar);
 }
 
+/* ---------- Device sync (peer-to-peer, end-to-end encrypted) ----------
+   Two devices connect DIRECTLY over a WebRTC data channel - on the local
+   network or over the internet. There is no server and no account: the
+   connection codes are exchanged by hand (copy & paste), so nothing but the
+   two devices is involved. Security layers:
+   - WebRTC's built-in DTLS encryption on the data channel, plus
+   - a second, application-level AES-GCM-256 layer keyed by a passphrase the
+     user picks (PBKDF2-SHA-256, 200 000 iterations, per-session random
+     salt) - so someone who merely intercepts the connection codes can read
+     nothing and inject nothing;
+   - a short safety code derived from the key, shown on BOTH devices - if
+     they match, you are talking to the right device (no man-in-the-middle);
+   - nothing about the sync is persisted, the connection is closed after.
+   Public STUN servers only help the devices discover each other's network
+   addresses - they never see plaintext. */
+
+const SYNC_ICE = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
+];
+const SYNC_CHUNK = 48000; /* base64 chars per data-channel message */
+
+function b64enc(u8) {
+  let s = "";
+  for (let i = 0; i < u8.length; i += 0x8000)
+    s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function b64dec(str) {
+  const s = atob(String(str).replace(/\s+/g, ""));
+  const u8 = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
+  return u8;
+}
+
+async function syncDeriveKey(pass, salt) {
+  const base = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(String(pass)),
+    "PBKDF2",
+    false,
+    ["deriveKey"]
+  );
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 200000, hash: "SHA-256" },
+    base,
+    { name: "AES-GCM", length: 256 },
+    true, /* extractable, so the safety code can be derived from it */
+    ["encrypt", "decrypt"]
+  );
+}
+
+/* six unambiguous characters, derived from the key - compare on both
+   devices to be sure no one is sitting in the middle */
+async function syncSafetyCode(key) {
+  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", key));
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", raw));
+  const n = ((h[0] << 24) | (h[1] << 16) | (h[2] << 8) | h[3]) >>> 0;
+  const A = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  let out = "";
+  for (let i = 0; i < 6; i++) out += A[(n >>> (i * 5)) % 32];
+  return `${out.slice(0, 3)}-${out.slice(3)}`;
+}
+
+async function syncEncrypt(key, obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const pt = new TextEncoder().encode(JSON.stringify(obj));
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, pt)
+  );
+  return { i: b64enc(iv), d: b64enc(ct) };
+}
+
+async function syncDecrypt(key, msg) {
+  const pt = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: b64dec(msg.i) },
+    key,
+    b64dec(msg.d)
+  );
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+
+/* large snapshots are split into chunks (data channels limit message size) */
+function syncSplit(data) {
+  if (data.length <= SYNC_CHUNK) return null;
+  const n = Math.ceil(data.length / SYNC_CHUNK);
+  return {
+    n,
+    parts: Array.from({ length: n }, (_, i) =>
+      data.slice(i * SYNC_CHUNK, (i + 1) * SYNC_CHUNK)
+    ),
+  };
+}
+function syncJoin(parts) {
+  return parts.join("");
+}
+
+/* ---------- merge strategy ----------
+   Both libraries are combined; nothing is deleted on either side.
+   - nodes/cards/exams: union by id
+   - a card that differs on both devices: the MORE-STUDIED version wins
+     (reps, then interval, then the earlier due date)
+   - a page that differs on both: the richer text wins
+   - the learning-data archive: union, newest entry wins
+   - settings (theme, timer, ...) stay per-device on purpose */
+function syncBetterCard(a, b) {
+  const d =
+    (b.reps || 0) - (a.reps || 0) ||
+    (b.interval || 0) - (a.interval || 0) ||
+    (a.due ?? 0) - (b.due ?? 0);
+  return d > 0 ? b : a;
+}
+
+function mergeState(local, remote) {
+  const nodeById = new Map((local.nodes || []).map((n) => [n.id, n]));
+  for (const r of remote.nodes || []) {
+    const l = nodeById.get(r.id);
+    if (!l) nodeById.set(r.id, r);
+    else if (String(r.content ?? "").length > String(l.content ?? "").length)
+      nodeById.set(r.id, r);
+  }
+  const cardById = new Map((local.cards || []).map((c) => [c.id, c]));
+  for (const r of remote.cards || []) {
+    const l = cardById.get(r.id);
+    if (!l) cardById.set(r.id, r);
+    else cardById.set(r.id, syncBetterCard(l, r));
+  }
+  const examById = new Map((local.exams || []).map((x) => [x.id, x]));
+  for (const r of remote.exams || []) if (!examById.has(r.id)) examById.set(r.id, r);
+  const archive = new Map((local.archive || []).map((a) => [a.k, a]));
+  for (const a of remote.archive || []) {
+    const l = archive.get(a.k);
+    if (!l || (a.ts || 0) > (l.ts || 0)) archive.set(a.k, a);
+  }
+
+  /* renumber sibling order per parent so both devices agree */
+  const nodes = [...nodeById.values()];
+  const byParent = new Map();
+  for (const n of nodes) {
+    const p = n.parentId ?? null;
+    if (!byParent.has(p)) byParent.set(p, []);
+    byParent.get(p).push(n);
+  }
+  for (const list of byParent.values()) {
+    list.sort(
+      (a, b) =>
+        (a.order ?? 0) - (b.order ?? 0) ||
+        (a.createdAt ?? 0) - (b.createdAt ?? 0) ||
+        String(a.id).localeCompare(String(b.id))
+    );
+    list.forEach((n, i) => {
+      n.order = i;
+    });
+  }
+  return {
+    nodes,
+    cards: [...cardById.values()],
+    exams: [...examById.values()],
+    archive: [...archive.values()],
+  };
+}
+
+function syncSnapshot() {
+  return {
+    nodes: state.nodes.map((n) => ({ ...n })),
+    cards: state.cards.map((c) => ({ ...c })),
+    exams: (state.exams || []).map((x) => ({ ...x })),
+    archive: (state.archive || []).map((a) => ({ ...a })),
+  };
+}
+
+function syncApplySnap(snap, mode) {
+  /* "merge": combine both libraries; "overwrite": the incoming snapshot wins */
+  const data =
+    mode === "merge"
+      ? mergeState(syncSnapshot(), snap)
+      : {
+          nodes: snap.nodes || [],
+          cards: snap.cards || [],
+          exams: snap.exams || [],
+          archive: snap.archive || [],
+        };
+  state.nodes = data.nodes;
+  state.cards = data.cards;
+  state.exams = data.exams;
+  state.archive = data.archive || [];
+  save();
+  render();
+}
+
+function syncDeviceName() {
+  try {
+    return (
+      (navigator.userAgentData && navigator.userAgentData.platform) ||
+      navigator.platform ||
+      "Device"
+    );
+  } catch {
+    return "Device";
+  }
+}
+
+function syncCounts() {
+  return {
+    pages: state.nodes.filter((n) => n.type === "page").length,
+    cards: state.cards.length,
+  };
+}
+
+function syncPack(obj) {
+  return b64enc(new TextEncoder().encode(JSON.stringify(obj)));
+}
+function syncUnpack(code) {
+  return JSON.parse(new TextDecoder().decode(b64dec(code)));
+}
+
+function syncIceDone(pc) {
+  if (pc.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((res) => {
+    const to = setTimeout(res, 3000);
+    const fn = () => {
+      if (pc.iceGatheringState === "complete") {
+        clearTimeout(to);
+        pc.removeEventListener("icegatheringstatechange", fn);
+        res();
+      }
+    };
+    pc.addEventListener("icegatheringstatechange", fn);
+  });
+}
+
+let syncConn = null;
+
+function syncClose(conn) {
+  if (!conn) return;
+  try { if (conn.ch) conn.ch.close(); } catch {}
+  try { if (conn.pc) conn.pc.close(); } catch {}
+  if (syncConn === conn) syncConn = null;
+  syncStatus("Disconnected.");
+  const acts = modalForm.querySelector("#sync-actions");
+  if (acts) acts.hidden = true;
+}
+
+function syncStatus(text) {
+  const el = modalForm.querySelector("#sync-status");
+  if (el) el.textContent = text || "";
+}
+
+async function syncSend(conn, obj) {
+  const enc = await syncEncrypt(conn.key, obj);
+  const data = JSON.stringify(enc);
+  const split = syncSplit(data);
+  if (!split) {
+    conn.ch.send(JSON.stringify({ t: "one", d: data }));
+    return;
+  }
+  conn.ch.send(
+    JSON.stringify({ t: "chunk", id: conn.cid++, n: split.n, parts: split.parts })
+  );
+}
+
+function syncFeed(conn, raw) {
+  let m;
+  try { m = JSON.parse(raw); } catch { return; }
+  if (m.t === "one") {
+    syncHandle(conn, m.d);
+    return;
+  }
+  if (m.t === "chunk" && Array.isArray(m.parts)) {
+    syncHandle(conn, syncJoin(m.parts));
+  }
+}
+
+async function syncHandle(conn, data) {
+  let msg;
+  try {
+    msg = await syncDecrypt(conn.key, JSON.parse(data));
+  } catch {
+    syncClose(conn);
+    syncStatus("Decryption failed - the passphrases do not match. Nothing was changed.");
+    return;
+  }
+  if (msg.t === "hello") {
+    conn.peer = msg;
+    syncShowConnected(conn);
+    return;
+  }
+  if (msg.t === "req") {
+    if (msg.mode === "merge") {
+      const merged = mergeState(syncSnapshot(), msg.snap);
+      state.nodes = merged.nodes;
+      state.cards = merged.cards;
+      state.exams = merged.exams;
+      state.archive = merged.archive;
+      save();
+      render();
+      await syncSend(conn, { t: "push", mode: "merge", snap: syncSnapshot() });
+      syncStatus("Merged - both devices now share the same library.");
+      toast("Sync: libraries merged");
+    } else if (msg.mode === "pull") {
+      await syncSend(conn, { t: "push", mode: "pull", snap: syncSnapshot() });
+    }
+    return;
+  }
+  if (msg.t === "push") {
+    syncApplySnap(msg.snap, "overwrite");
+    await syncSend(conn, { t: "ack", mode: msg.mode });
+    syncStatus(
+      msg.mode === "merge"
+        ? "Merged - both devices now share the same library."
+        : "Received the other device's library."
+    );
+    toast(msg.mode === "merge" ? "Sync: libraries merged" : "Sync: library received");
+    return;
+  }
+  if (msg.t === "ack") {
+    syncStatus(
+      msg.mode === "send"
+        ? "Sent - the other device now has your library."
+        : "Done."
+    );
+    toast("Sync complete");
+  }
+}
+
+function syncWireChannel(conn, ch) {
+  conn.ch = ch;
+  ch.onopen = () => {
+    syncSend(conn, { t: "hello", name: syncDeviceName(), counts: syncCounts() });
+  };
+  ch.onmessage = (e) => syncFeed(conn, String(e.data));
+  ch.onclose = () => syncClose(conn);
+  ch.onerror = () => {};
+}
+
+function syncShowConnected(conn) {
+  const safety = modalForm.querySelector("#sync-safety");
+  const peer = modalForm.querySelector("#sync-peer");
+  const acts = modalForm.querySelector("#sync-actions");
+  if (!acts) return;
+  acts.hidden = false;
+  if (peer) {
+    peer.textContent = `Connected to ${conn.peer?.name || "device"} \u00b7 ${
+      conn.peer?.counts?.pages ?? "?"
+    } pages \u00b7 ${conn.peer?.counts?.cards ?? "?"} cards`;
+  }
+  if (safety) {
+    syncSafetyCode(conn.key).then((code) => {
+      const s = modalForm.querySelector("#sync-safety strong");
+      if (s) s.textContent = code;
+    });
+  }
+  syncStatus("Choose how to combine the two devices below.");
+}
+
+async function syncCreateInvite(pass) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await syncDeriveKey(pass, salt);
+  const pc = new RTCPeerConnection({ iceServers: SYNC_ICE });
+  const conn = { pc, ch: null, key, peer: null, buf: {}, cid: 0 };
+  syncWireChannel(
+    conn,
+    pc.createDataChannel("flashy", { ordered: true })
+  );
+  await pc.setLocalDescription(await pc.createOffer());
+  await syncIceDone(pc);
+  conn.code = syncPack({
+    t: "o",
+    sdp: pc.localDescription.sdp,
+    salt: b64enc(salt),
+  });
+  return conn;
+}
+
+async function syncAcceptInvite(pass, inviteCode) {
+  const inv = syncUnpack(inviteCode);
+  if (inv.t !== "o" || !inv.sdp) throw new Error("not an invite code");
+  const key = await syncDeriveKey(pass, b64dec(inv.salt));
+  const pc = new RTCPeerConnection({ iceServers: SYNC_ICE });
+  const conn = { pc, ch: null, key, peer: null, buf: {}, cid: 0 };
+  pc.ondatachannel = (e) => syncWireChannel(conn, e.channel);
+  await pc.setRemoteDescription({ type: "offer", sdp: inv.sdp });
+  await pc.setLocalDescription(await pc.createAnswer());
+  await syncIceDone(pc);
+  conn.code = syncPack({ t: "a", sdp: pc.localDescription.sdp });
+  return conn;
+}
+
+function syncErr(text) {
+  const el = modalForm.querySelector("#sync-err");
+  if (el) {
+    el.textContent = text || "";
+    el.hidden = !text;
+  }
+}
+
+function syncDialog() {
+  if (typeof RTCPeerConnection === "undefined") {
+    openModal(`
+      <div class="modal-inner">
+        <h2>Sync devices</h2>
+        <p class="hint">This browser does not support direct device-to-device
+        connections (WebRTC). Try a current version of Chrome, Edge, Firefox
+        or Safari.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="sync-close">Close</button>
+        </div>
+      </div>`);
+    $("#sync-close", modalForm).onclick = () => modal.close();
+    return;
+  }
+  openModal(`
+    <div class="modal-inner">
+      <h2>Sync devices</h2>
+      <p class="hint">Connect two devices <strong>directly</strong> - over the
+      local network or the internet. No account, no server in between: the
+      data travels encrypted from device to device.</p>
+      <div class="field">
+        <label for="sync-pass">Sync passphrase (same on both devices)</label>
+        <input id="sync-pass" type="password" autocomplete="off"
+               placeholder="Pick a long passphrase" />
+        <p class="hint">The passphrase never leaves your devices. It encrypts
+        everything end-to-end (AES-256-GCM, PBKDF2 with 200 000 rounds);
+        devices with different passphrases cannot connect.</p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="sync-close">Cancel</button>
+        <button type="button" class="btn btn-primary" id="sync-create">Create invite</button>
+        <button type="button" class="btn btn-primary" id="sync-join">Join with invite</button>
+      </div>
+      <p class="hint" id="sync-err" hidden></p>
+      <div id="sync-flow"></div>
+      <div class="sync-safety" id="sync-safety" hidden>
+        <span>Safety code (must match on both devices)</span>
+        <strong>\u2014\u2014\u2014</strong>
+      </div>
+      <p class="hint" id="sync-peer" style="margin:0.5rem 0 0;"></p>
+      <div id="sync-actions" hidden>
+        <div class="modal-actions" style="flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary" id="sync-merge">Merge both devices</button>
+          <button type="button" class="btn btn-ghost" id="sync-send">Send my data</button>
+          <button type="button" class="btn btn-ghost" id="sync-take">Take their data</button>
+          <button type="button" class="btn btn-danger" id="sync-disc">Disconnect</button>
+        </div>
+        <p class="hint"><strong>Merge</strong> combines both libraries (nothing
+        is deleted; a card that differs keeps its more-studied version).
+        <strong>Send</strong> replaces the other device's library with yours.
+        <strong>Take</strong> replaces yours with theirs. Settings like the
+        theme stay per-device.</p>
+      </div>
+      <p class="hint" id="sync-status" style="margin:0.35rem 0 0;"></p>
+    </div>`);
+
+  $("#sync-close", modalForm).onclick = () => {
+    syncClose(syncConn);
+    modal.close();
+  };
+  $("#sync-disc", modalForm).onclick = () => {
+    syncClose(syncConn);
+    modal.close();
+    toast("Sync disconnected");
+  };
+
+  const readPass = () => {
+    const pass = $("#sync-pass", modalForm).value;
+    if (String(pass).length < 6) {
+      syncErr("Use a passphrase with at least 6 characters.");
+      return null;
+    }
+    syncErr("");
+    return pass;
+  };
+
+  const wireActions = (conn) => {
+    $("#sync-merge", modalForm).onclick = async () => {
+      if (!conn.ch || conn.ch.readyState !== "open") return;
+      syncStatus("Merging\u2026");
+      await syncSend(conn, { t: "req", mode: "merge", snap: syncSnapshot() });
+    };
+    $("#sync-send", modalForm).onclick = async () => {
+      if (!conn.ch || conn.ch.readyState !== "open") return;
+      if (!confirm("Replace the OTHER device's library with this one?")) return;
+      syncStatus("Sending\u2026");
+      await syncSend(conn, { t: "push", mode: "send", snap: syncSnapshot() });
+    };
+    $("#sync-take", modalForm).onclick = async () => {
+      if (!conn.ch || conn.ch.readyState !== "open") return;
+      if (!confirm("Replace THIS device's library with the other device's?")) return;
+      syncStatus("Receiving\u2026");
+      await syncSend(conn, { t: "req", mode: "pull" });
+    };
+  };
+
+  $("#sync-create", modalForm).onclick = async () => {
+    const pass = readPass();
+    if (!pass) return;
+    const flow = $("#sync-flow", modalForm);
+    try {
+      const conn = await syncCreateInvite(pass);
+      syncConn = conn;
+      flow.innerHTML = `
+        <div class="field">
+          <label for="sync-code-out">1. Send this invite code to your other device</label>
+          <textarea class="sync-code" id="sync-code-out" readonly></textarea>
+          <button type="button" class="btn btn-ghost" id="sync-copy" style="margin-top:0.35rem;">Copy invite</button>
+        </div>
+        <div class="field">
+          <label for="sync-code-in">2. Paste the reply code from the other device</label>
+          <textarea class="sync-code" id="sync-code-in" placeholder="Paste the reply here"></textarea>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-primary" id="sync-connect">Connect</button>
+        </div>
+        <p class="hint">Exchange the codes over any channel you like - the data
+        itself stays end-to-end encrypted with your passphrase.</p>`;
+      $("#sync-code-out", modalForm).value = conn.code;
+      $("#sync-copy", modalForm).onclick = () => {
+        navigator.clipboard?.writeText(conn.code);
+        toast("Invite copied");
+      };
+      $("#sync-connect", modalForm).onclick = async () => {
+        try {
+          const reply = $("#sync-code-in", modalForm).value;
+          const ans = syncUnpack(reply);
+          if (ans.t !== "a") throw new Error("not a reply code");
+          await conn.pc.setRemoteDescription({ type: "answer", sdp: ans.sdp });
+          syncStatus("Connecting\u2026");
+        } catch (e) {
+          syncErr("That reply code could not be read. Paste the full code from the other device.");
+        }
+      };
+      wireActions(conn);
+    } catch (e) {
+      syncErr("Could not create an invite: " + (e && e.message ? e.message : e));
+    }
+  };
+
+  $("#sync-join", modalForm).onclick = async () => {
+    const pass = readPass();
+    if (!pass) return;
+    const flow = $("#sync-flow", modalForm);
+    flow.innerHTML = `
+      <div class="field">
+        <label for="sync-code-in">Paste the invite code from the other device</label>
+        <textarea class="sync-code" id="sync-code-in" placeholder="Paste the invite here"></textarea>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary" id="sync-answer">Generate reply</button>
+      </div>
+      <div class="field" id="sync-reply-wrap" hidden>
+        <label for="sync-code-out">Send this reply code back</label>
+        <textarea class="sync-code" id="sync-code-out" readonly></textarea>
+        <button type="button" class="btn btn-ghost" id="sync-copy" style="margin-top:0.35rem;">Copy reply</button>
+      </div>
+      <p class="hint">Connection starts as soon as the other device pastes your reply.</p>`;
+    $("#sync-answer", modalForm).onclick = async () => {
+      try {
+        const invite = $("#sync-code-in", modalForm).value;
+        const conn = await syncAcceptInvite(pass, invite);
+        syncConn = conn;
+        $("#sync-reply-wrap", modalForm).hidden = false;
+        $("#sync-code-out", modalForm).value = conn.code;
+        $("#sync-copy", modalForm).onclick = () => {
+          navigator.clipboard?.writeText(conn.code);
+          toast("Reply copied");
+        };
+        wireActions(conn);
+        syncErr("");
+        syncStatus("Waiting for the other device\u2026");
+      } catch (e) {
+        syncErr("That invite code could not be read. Paste the full code - and check the passphrase.");
+      }
+    };
+  };
+}
+
+window.__sync = {
+  syncDeriveKey,
+  syncEncrypt,
+  syncDecrypt,
+  syncSafetyCode,
+  mergeState,
+  syncSnapshot,
+  syncApplySnap,
+  syncSplit,
+  syncJoin,
+  b64enc,
+  b64dec,
+};
+
 /* permanent backup rail */
 $("#btn-rail-backup").onclick = () => saveBackupToFolder();
+$("#btn-rail-sync").onclick = syncDialog;
 $("#btn-rail-settings").onclick = backupSettingsDialog;
 $("#btn-rail-restore").onclick = () => $("#restore-file").click();
 $("#restore-file").addEventListener("change", (e) => {

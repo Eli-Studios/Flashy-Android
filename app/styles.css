@@ -604,6 +604,8 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 
 .view { max-width: 900px; margin: 0 auto; }
+/* the wiki editor gets extra room to breathe */
+.view:has(.doc-editor) { max-width: 1080px; }
 
 .crumbs {
   display: flex;
@@ -1802,10 +1804,11 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 
 /* block editor surface */
 .doc-surface {
-  min-height: 340px;
-  padding: 0.9rem 0.4rem 2.5rem;
+  min-height: 62vh;
+  padding: 1.1rem 0.5rem 3rem;
   outline: none;
   cursor: text;
+  font-size: 1.06rem;
 }
 
 .doc-block {
@@ -2268,4 +2271,29 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
   border: 1px solid var(--accent);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
+}
+
+/* device sync dialog */
+.sync-code {
+  width: 100%;
+  min-height: 92px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  word-break: break-all;
+}
+.sync-safety {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  font-size: 0.9rem;
+}
+.sync-safety strong {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.12em;
 }
